@@ -1,0 +1,92 @@
+diff --git a/internal/api/agent.go b/internal/api/agent.go
+index e503495..4748a5c 100644
+--- a/internal/api/agent.go
++++ b/internal/api/agent.go
+@@ -156,6 +156,8 @@ func newAgentSecret() string {
+ }
+ 
+ // agentTokenFrom 取请求里的 agent 令牌：X-Xiaoju-Agent，或 Authorization: Bearer xa_…（不接受放在网址里）。
++// 网页（浏览器）开 WebSocket 不能自己加请求头，只能带子协议：new WebSocket(url, ["xiaoju", "xa_…"])，
++// 所以 WebSocket 握手时也认 Sec-WebSocket-Protocol 里 xa_ 开头的那一项（网页版云控看实时画面用）。
+ func agentTokenFrom(r *http.Request) string {
+ 	if t := strings.TrimSpace(r.Header.Get("X-Xiaoju-Agent")); t != "" {
+ 		return t
+@@ -163,6 +165,15 @@ func agentTokenFrom(r *http.Request) string {
+ 	if t, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && strings.HasPrefix(t, agentTokenPrefix) {
+ 		return strings.TrimSpace(t)
+ 	}
++	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
++		for _, h := range r.Header.Values("Sec-WebSocket-Protocol") {
++			for _, p := range strings.Split(h, ",") {
++				if p = strings.TrimSpace(p); strings.HasPrefix(p, agentTokenPrefix) {
++					return p
++				}
++			}
++		}
++	}
+ 	return ""
+ }
+ 
+diff --git a/internal/api/stream.go b/internal/api/stream.go
+index 7bdd7c4..827467b 100644
+--- a/internal/api/stream.go
++++ b/internal/api/stream.go
+@@ -334,7 +334,14 @@ func (s *Server) streamWS(w http.ResponseWriter, r *http.Request) {
+ 
+ // serve 接上一条直播连接（已经验过身份）。家里电脑的 /api/agent/v1/stream 和中转的 /live 都用它（见 live_relay.go）。
+ func (h *streamHub) serve(w http.ResponseWriter, r *http.Request, name string, pub, ack bool, window int) {
+-	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
++	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
++		CompressionMode: websocket.CompressionDisabled,
++		// 网页版云控（GitHub Pages 上）跨域来看：身份靠请求头 / 子协议里的令牌或中转的签名通行证，不靠 Cookie，
++		// 别的网站拿不到这些，所以不用按 Origin 拦（库默认只许同域名的网页连）。
++		InsecureSkipVerify: true,
++		// 网页带令牌时同时带 "xiaoju" 子协议，服务端要回选一个，浏览器才认这条连接
++		Subprotocols: []string{"xiaoju"},
++	})
+ 	if err != nil {
+ 		return // Accept 已经回了错误
+ 	}
+diff --git a/internal/api/stream_test.go b/internal/api/stream_test.go
+index e67b341..972a305 100644
+--- a/internal/api/stream_test.go
++++ b/internal/api/stream_test.go
+@@ -593,3 +593,38 @@ func TestStreamWebSocketAckLimitsBytesInFlight(t *testing.T) {
+ 		t.Fatalf("a fourth big frame went out with 150 KB in flight: %d", b[11])
+ 	}
+ }
++
++// 网页版云控：浏览器从 GitHub Pages 跨域连直播通道，令牌放在子协议里（浏览器不能加请求头）。
++func TestStreamBrowserCrossOrigin(t *testing.T) {
++	ts := streamTestServer(t)
++	u := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/agent/v1/stream?role=sub&room=web"
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	h := http.Header{}
++	h.Set("Origin", "https://someone.github.io")
++	c, _, err := websocket.Dial(ctx, u, &websocket.DialOptions{HTTPHeader: h, Subprotocols: []string{"xiaoju", "xa_abc"}})
++	if err != nil {
++		t.Fatalf("cross-origin dial: %v", err)
++	}
++	defer c.CloseNow()
++	if c.Subprotocol() != "xiaoju" {
++		t.Fatalf("subprotocol = %q, want xiaoju", c.Subprotocol())
++	}
++	if m := readText(t, c); m["pub"] != false {
++		t.Fatalf("first message %v", m)
++	}
++}
++
++func TestAgentTokenFromSubprotocol(t *testing.T) {
++	r := httptest.NewRequest("GET", "/api/agent/v1/stream", nil)
++	r.Header.Set("Upgrade", "websocket")
++	r.Header.Set("Sec-WebSocket-Protocol", "xiaoju, xa_secret")
++	if got := agentTokenFrom(r); got != "xa_secret" {
++		t.Fatalf("got %q", got)
++	}
++	// 不是 WebSocket 握手：不认子协议头
++	r.Header.Del("Upgrade")
++	if got := agentTokenFrom(r); got != "" {
++		t.Fatalf("plain request took token from subprotocol header: %q", got)
++	}
++}

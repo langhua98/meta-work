@@ -5,6 +5,7 @@
 ## 目录
 
 - `src/xiaoju-push/`：小橘推送 iPhone App（含云控控制端 `App/Remote/`）。编好的 ipa 在 Release「xiaoju-push」。
+- `web/yunkong/`：云控网页版（浏览器里用云控，不用装 ipa），打开 https://langhua98.github.io/meta-work/web/yunkong/ 。
 - `src/xiaoju-pipe/`：小橘双机（两台 iPhone 合跑模型）。小橘推送编译时也用它的 `core/`、`metal/`、`ios/App/`，不能删。
 - `scripts/`：
   - `upload_package.py`：把编好的安装包传到小橘云盘「软件包」
