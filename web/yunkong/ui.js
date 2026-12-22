@@ -116,8 +116,21 @@ function menu(title, items) {
 
 // ───────────────────────── 列表和表单 ─────────────────────────
 
-const section = (title, kids, foot, cls = "") => h("section", { class: "sec " + cls },
-  title && h("h2", {}, title), h("div", { class: "card" }, kids), foot && h("p", { class: "foot" }, foot));
+const helpOpen = new Set();   // 点开过的说明，重画时不收回去
+/** 一组：标题、卡片。help 是说明，收在标题旁边的小问号里 */
+function section(title, kids, help, cls = "") {
+  const key = title + "|" + String(help).slice(0, 20), tip = help && h("p", { class: "help", hidden: !helpOpen.has(key) }, help);
+  const q = help && h("button", { type: "button", class: "q", "aria-label": `${title || "这一项"}：说明`, "aria-expanded": String(helpOpen.has(key)), onclick: () => {
+    if (!helpOpen.delete(key)) helpOpen.add(key);
+    tip.hidden = !helpOpen.has(key); q.setAttribute("aria-expanded", String(!tip.hidden));
+  } }, icon("circle-help"));
+  return h("section", { class: "sec " + cls }, (title || help) && h("div", { class: "sec-h" }, h("h2", {}, title), q), tip, h("div", { class: "card" }, kids));
+}
+const byDay = (list, at) => {
+  const out = [];
+  for (const e of list) { const t = fmt.dayTitle(at(e)); if (out.length && out[out.length - 1][0] === t) out[out.length - 1][1].push(e); else out.push([t, [e]]); }
+  return out;
+};
 const line = (title, value) => h("div", { class: "line" }, h("span", { class: "grow" }, title), h("span", { class: "muted val" }, value));
 const titled = (title, sub, ic) => h("span", { class: "grow titled" }, ic && icon(ic), h("span", {}, title, sub && h("small", {}, sub)));
 
@@ -125,8 +138,8 @@ function toggle(title, value, set, { sub, ic, disabled, busy } = {}) {
   return h("label", { class: "line" }, titled(title, sub, ic), busy && spin(),
     h("input", { type: "checkbox", class: "switch", role: "switch", checked: !!value, disabled: !!disabled || !!busy, onchange: e => set(e.target.checked) }));
 }
-function seg(options, value, set, { disabled, name, wide } = {}) {
-  return h("div", { class: "seg" + (wide ? " wide" : ""), role: "group", "aria-label": name }, options.map(([v, t]) =>
+function seg(options, value, set, { disabled, name, wide, cls = "" } = {}) {
+  return h("div", { class: "seg " + cls + (wide ? " wide" : ""), role: "group", "aria-label": name }, options.map(([v, t]) =>
     h("button", { type: "button", class: v === value ? "on" : "", "aria-pressed": String(v === value), disabled: !!disabled,
       onclick: () => { if (v !== value) set(v); } }, t)));
 }
@@ -139,26 +152,23 @@ function stepper(title, value, min, max, step, set, disabled) {
   return h("div", { class: "line" }, h("span", { class: "grow" }, title),
     h("span", { class: "stepper" }, b("−", value - step, value > min), b("＋", value + step, value < max)));
 }
-/** 滑块：拖的时候只改数字，松手才 set。value 没有 = 显示「未知」 */
+/** 滑块：拖的时候只改数字，松手才 set。value 没有 = 显示「还没读到」 */
 function slider(title, value, set, { min = 0, max = 100, step = 5, unit = "", fallback = 50, ic, busy, disabled, show } = {}) {
   const text = v => show ? show(v) : `${v}${unit}`;
-  const num = h("span", { class: "muted num" }, value === null || value === undefined ? "未知" : text(value));
+  const num = h("span", { class: "muted num" }, value === null || value === undefined ? "还没读到" : text(value));
+  const fill = v => `--v:${(v - min) / (max - min) * 100}%`;
   return h("div", { class: "line col" },
     h("div", { class: "head" }, titled(title, "", ic), busy && spin(), num),
     // min / max / step 要写在 value 前面：h() 按顺序设，反过来 value 会被默认范围截断
-    h("input", { type: "range", min, max, step, "aria-label": title, disabled: !!busy || !!disabled, value: value ?? fallback,
-      oninput: e => { num.textContent = text(Number(e.target.value)); }, onchange: e => set(Number(e.target.value)) }));
+    h("input", { type: "range", min, max, step, "aria-label": title, disabled: !!busy || !!disabled, value: value ?? fallback, style: fill(value ?? fallback),
+      oninput: e => { num.textContent = text(Number(e.target.value)); e.target.style.cssText = fill(Number(e.target.value)); }, onchange: e => set(Number(e.target.value)) }));
 }
 
-/** 设置 App 那样的一行：彩色方块图标 + 标题 + 小字 */
-const feature = (title, sub, ic, color, go, busy) => h("button", { type: "button", class: "line tap", onclick: go },
-  h("span", { class: "sq " + color }, icon(ic)), titled(title, sub), busy ? spin() : icon("chevron-right", "faint"));
-
-const EV_ICON = { ok: ["check", "green"], failed: ["x", "red"], note: ["info", "gray"] };
+const EV_ICON = { ok: ["check", ""], failed: ["x", "bad"], note: ["info", ""] };
 function eventRow(e, showDevice) {
   const [ic, color] = EV_ICON[e.outcome] || EV_ICON.note;
   const i = e.files.findIndex(f => f.kind === "image");
-  const pic = i >= 0 ? h("img", { class: "ev-pic", alt: "" }) : null;
+  const pic = i >= 0 ? h("img", { class: "row-pic", alt: "" }) : null;
   if (pic) blobs.url(events.key(e, i)).then(u => { if (u) pic.src = u; else pic.remove(); });
   return h("button", { type: "button", class: "line tap ev", onclick: () => eventSheet(e) },
     h("span", { class: "dot " + color }, icon(ic)),
@@ -233,23 +243,6 @@ function clipVideo(sc, got, refetch, say, onlocal = () => {}) {
   v.src = got.url;
   return v;
 }
-/** 弹窗里放一段（移动侦测、门口记录用） */
-function playSheet(mon, e, got) {
-  sheet(`${fmt.day(e.at)} ${fmt.hms(e.at)}${e.labels ? " · " + e.labels : ""}`, sc => {
-    const status = h("p", { class: "note" }), name = `${mon.dev}-${e.name}.${e.sound ? "wav" : e.video ? "mp4" : "jpg"}`;
-    const save = h("div", {}, saveRow(got.url, name, got.blob));
-    let el;
-    if (e.video && !e.sound) {
-      el = clipVideo(sc, got, () => mon.fetch(e), s => { status.textContent = s; }, l => save.replaceChildren(saveRow(l.url, name, l.blob)));
-    } else {
-      el = media(e.sound ? "audio" : "image", got.url);
-      if (e.sound) el.autoplay = true;
-      if (got.blob) sc.leave(() => URL.revokeObjectURL(got.url));
-    }
-    return [h("div", { class: "files" }, el), status, save];
-  });
-}
-
 /** 在图上拖方框：最多 max 个，坐标 0~1；change 每次变了都叫 */
 function boxEditor(max, rects, change) {
   const img = h("img", { alt: "画面", draggable: "false" }), layer = h("div", { class: "boxes" });

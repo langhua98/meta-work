@@ -143,7 +143,7 @@ LiveAudio.all = new Set();
 // 浏览器要点过一下才让出声：每次点都试着把声音打开
 for (const t of ["click", "touchend", "keydown"]) document.addEventListener(t, () => { for (const a of LiveAudio.all) a.ctx.resume(); }, true);
 
-const VIA_SERVER = "经家里电脑", VIA_RELAY = "经 Hugging Face 中转", VIA_MAIL = "即时信箱（慢）";
+const VIA_SERVER = "经家里电脑", VIA_RELAY = "经 Hugging Face 中转", VIA_MAIL = "一张张传（慢）";
 
 /** 一路实时画面，画在自己的 canvas 上；canvas 可以在控制台小图、设备页、全屏之间搬来搬去，画面不断。
     note / 有没有画面变了 emit("live:名字")，帧率码率每秒 emit("stat:名字") */
@@ -176,7 +176,7 @@ class Player {
     this.resetTimeline(200);
     this.h264 = this.newDecoder(g);
     if (o.sound) this.enableAudio();
-    this.say("连接直播通道…");
+    this.say("正在连…");
     this.room = `遥控/${dev}/视频/` + [...crypto.getRandomValues(new Uint8Array(8))].map(b => b.toString(16).padStart(2, "0")).join("");
     const cmd = { id: newId(), do: "video", lens: o.lens, fps: o.fps, width: o.width, quality: o.quality, av: true, audio: wantAudio,
       flip: o.flip, stamp: o.stamp, pair: cfg.pair(dev) };
@@ -189,7 +189,7 @@ class Player {
     }
     if (!this.live(g)) { if (ws) ws.close(); return; }
     if (!ws) {
-      if (o.mailbox) await this.mailbox(cmd, g); else this.say("连不上直播通道");
+      if (o.mailbox) await this.mailbox(cmd, g); else this.say("连不上家里的云盘");
       if (this.live(g)) this.stop();
       return;
     }
@@ -200,7 +200,7 @@ class Player {
     catch (e) { if (this.live(g)) { this.stop(); this.say("发起失败：" + why(e)); } return; }
     if (!this.live(g)) return;
     this.liveCmd = cmd;
-    this.say("等对方开始推流…");
+    this.say("等它开始传画面…");
     this.attach(ws, g);
     this.guard = setInterval(() => this.watch(g), 1000);
     this.watchReceipt(cmd.id, g);
@@ -250,8 +250,8 @@ class Player {
           seenPub = true;
           if (this.pubGone) {   // 推流端回来了：从它的关键帧重新开始
             this.pubGone = false; this.switched(g);
-            if (!this.hasFrame) this.say("对方那头回来了，等画面…");
-          } else if (!this.frames) this.say("对方开始推流了…");
+            if (!this.hasFrame) this.say("它回来了，等画面…");
+          } else if (!this.frames) this.say("画面马上来…");
         } else if (ev.data.includes('"pub":false') && seenPub) {
           // 中转上的推流断了：对方可能还连着家里电脑，换回去；不然连接留着，等它回来（见 watch）
           if (this.route === VIA_RELAY) this.lost(ws, g); else this.pubGone = true;
@@ -355,7 +355,7 @@ class Player {
       try { r = (await cloud.relayWait(RemoteBox.receipt(this.name, id), 20))[0]; } catch { await sleep(1000); }
       if (!this.live(g)) return;
       if (!r) continue;
-      if (r.ok === false) { this.stop(); this.say(r.text || "对方没开始推流"); return; }
+      if (r.ok === false) { this.stop(); this.say(r.text || "它没开始传画面"); return; }
       this.relayOK = r.relay === true;
       if (this.relayOK && this.route === VIA_SERVER) {
         const t = await this.ticket();
@@ -383,7 +383,7 @@ class Player {
     if (back) { const seen = back.sawPub; this.swap(back, VIA_SERVER, g); this.pubGone = !seen; return; }
     const had = this.frames;
     this.stop();
-    this.say(had ? "这台设备和云盘的连接断了，不是对方那头的问题" : "直播通道断了");
+    this.say(had ? "你这边和云盘的连接断了" : "连接断了");
   }
 
   /** 对方那头出了问题不马上结束（和 App 一样）：推流端断开先等 8 秒，或者连着但 10 秒没画面，就重新叫它推流一次；
@@ -395,26 +395,26 @@ class Player {
     if (now < this.blipUntil || this.swapping) return;
     if (!this.troubleAt) {
       this.troubleAt = now; this.hasFrame = false;
-      this.say(this.pubGone ? "对方那头断开了，等它回来…" : "对方那头没画面了，重新叫它推流…");
+      this.say(this.pubGone ? "它断开了，等它回来…" : "它没画面了，重新叫它传…");
     }
     if (!this.resentAt) {
       if (stalled || now - this.troubleAt >= 8000) { this.resentAt = now; this.resend(g); }
     } else if (now - this.resentAt >= 20000) {
       const alive = now - this.lastDataAt < 5000, gone = this.pubGone;
       this.stop();
-      this.say(gone ? "对方那头断开了，重新叫它推流也没回来（是对方那头的问题，不是你的网络）"
-        : alive ? "对方那头一直没画面，重新叫它推流也没恢复（是对方那头的问题，连接是好的）"
-        : "画面和声音都停了，重新叫对方推流也没恢复（可能是你的网络，也可能是对方那头）");
+      this.say(gone ? "它断开了，重新叫也没回来（是那台设备的问题，不是你的网络）"
+        : alive ? "它一直没画面，重新叫也没恢复（是那台设备的问题，连接是好的）"
+        : "画面和声音都停了，重新叫也没恢复（可能是你的网络，也可能是那台设备）");
     }
   }
   async resend(g) {
     if (!this.liveCmd) return;
     const id = newId();
-    this.say("重新叫对方推流…"); this.switched(g);
+    this.say("重新叫它传画面…"); this.switched(g);
     try { await cloud.relaySend(RemoteBox.inbox(this.name), { ...this.liveCmd, id }); }
-    catch (e) { if (this.live(g)) this.say("重新叫对方推流没发出去：" + why(e)); return; }
+    catch (e) { if (this.live(g)) this.say("重新叫它传画面，没发出去：" + why(e)); return; }
     let r; try { r = (await cloud.relayWait(RemoteBox.receipt(this.name, id), 20))[0]; } catch { /* */ }
-    if (this.live(g) && r && r.ok === false) { this.stop(); this.say("重新叫对方推流，对方回：" + (r.text || "没开始推流")); }
+    if (this.live(g) && r && r.ok === false) { this.stop(); this.say("重新叫它传画面，它说：" + (r.text || "没开始传")); }
   }
 
   /** 旧服务端 / 直播通道都连不上：即时信箱一帧帧长轮询（最多 60 秒，只有 JPEG） */
@@ -422,7 +422,7 @@ class Player {
     try { await cloud.relaySend(RemoteBox.inbox(this.name), { ...cmd, seconds: 60 }); }
     catch (e) { this.end = relayMissing(e) ? "云盘服务端还不支持实时画面" : "发起失败：" + why(e); this.say(this.end); return; }
     this.route = VIA_MAIL; this.codec = "JPEG";
-    this.say("直播通道连不上，用旧方式（较慢，最多 60 秒）…");
+    this.say("连得不顺，先一张张传（慢一些，最多 60 秒）…");
     const end = Date.now() + 72000;
     while (this.live(g) && Date.now() < end) {
       let msgs = [];
@@ -431,7 +431,7 @@ class Player {
       if (!this.live(g) || !last || !last.jpg) continue;
       try { const b = await createImageBitmap(new Blob([b64.dec(last.jpg)], { type: "image/jpeg" })); this.draw(b, last.rot || 0); b.close(); } catch { /* 坏帧 */ }
     }
-    if (this.live(g)) this.say("直播结束");
+    if (this.live(g)) this.say("看完了");
   }
 
   /** 直播中调参数，对方回的话放进 tip */
@@ -600,7 +600,7 @@ const talk = {
       const u = new URL(cfg.base.replace(/^http/, "ws") + "/api/agent/v1/stream");
       u.searchParams.set("room", room); u.searchParams.set("role", "pub");
       this.ws = new WebSocket(u, ["xiaoju", cfg.token]);
-      const open = new Promise((res, rej) => { this.ws.onopen = res; this.ws.onerror = () => rej(new Error("对讲没接通：连不上直播通道")); });
+      const open = new Promise((res, rej) => { this.ws.onopen = res; this.ws.onerror = () => rej(new Error("对讲没接通：连不上家里的云盘")); });
       await open;
       this.asked = true;
       const r = await control.send("talk", dev, { on: true, room }, 20);

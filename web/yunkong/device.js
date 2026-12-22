@@ -1,276 +1,280 @@
-// 小橘云控网页版 · 设备页和它下面的几页：全屏实时、录像回放、移动侦测、门口记录、侦测区域。
+// 小橘云控网页版 · 一台设备：画面和时间条、它的设置、全屏、录像设置、看哪些地方、安卓的侦测设置。
 "use strict";
 
-const hasVideo = d => d.kind !== "computer";
-const feat = (n, a) => (cams.of(n).state.features || []).includes(a);
-const href = (...parts) => "#/" + parts.map(encodeURIComponent).join("/");
-const firstLine = t => String(t || "").split("\n")[0];
+// ───────────────────────── 打开一台设备 ─────────────────────────
 
-/** 上次画面放进 <img>，变了自动换 */
-function snapImage(sc, name) {
-  const img = h("img", { class: "snap", alt: "", hidden: true });
-  let at = null;
-  const load = async () => {
-    const t = devices.st(name).snapAt || 0;
-    if (t === at) return;
-    at = t;
-    const u = t && await blobs.url("snap:" + name);
-    if (u) { img.src = u; img.hidden = false; }
-  };
-  sc.on(["status"], load); load();
-  return img;
+/** 宽屏（电脑）用左中右三栏，别的用手机那套 */
+const desk = matchMedia("(min-width: 1000px) and (min-height: 561px)");
+
+/** 开始看：给了 at 就放那一段，不然看现在的 */
+function openViewer(sc, d, at) {
+  const vw = new Viewer(sc, d), n = d.name, c = cams.of(n);
+  if (d.kind === "camera") (async () => {
+    if (!c.at || Date.now() - c.at > 60000) { c.at = Date.now(); await cams.load(n); }
+    if (!sc.dead) gimbal.probe(n);
+  })();
+  if (vw.records) {
+    sc.every(60000, () => { if (document.hidden) return; vw.m.fresh(45000); if (vw.day === today()) vw.loadDay(vw.day); });
+    vw.m.fresh(20000);
+  }
+  const find = () => vw.m.events.find(e => e.name === at);
+  if (!at) { vw.live(); vw.loadDay(today()); }
+  else if (find()) vw.playEvent(find());
+  else {
+    vw.begin("clip", {});
+    vw.m.fresh(0).then(() => { if (sc.dead || vw.mode !== "clip" || vw.e) return; if (find()) vw.playEvent(find()); else { toast("这段找不到了，可能已经删掉"); vw.live(); } });
+  }
+  return vw;
 }
 
-// ── 门铃改设置时画面上轻轻说一声 ──
-const blip = { name: "", text: "" };
-/** 门铃改灯、翻转、高清都会重启视频编码器，画面断 2～3 秒。门铃睡着时会回「下次打开画面时生效」，那就显示它回的话 */
-function showBlip(n, r) {
-  if (!cams.bell(n)) return;
-  const text = (r && r.text) || "", later = text.includes("下次");
-  if (!later) hub.player(n).expectBlip();
-  Object.assign(blip, { name: n, text: later ? firstLine(text) : "切换中，画面会顿一下" });
-  bus.emit("blip");
-  clearTimeout(blip.t);
-  blip.t = setTimeout(() => { blip.text = ""; bus.emit("blip"); }, later ? 5000 : 4000);
-}
+/** 从动态点进来的，返回就回动态 */
+const cameFrom = () => { const p = trail[trail.length - 2] || ""; return p.startsWith("#/feed") ? p : "#/"; };
 
-async function capture(d) {
-  const b = await hub.player(d.name).shot();
-  if (!b) return toast("还没有画面");
-  const t = new Date();
-  saveBlob(b, `${d.name}-${fmt.key(t)}-${fmt.hms(t).replace(/:/g, "")}.jpg`);
-  devices.snapshot(d.name, b);
-  events.add({ target: d.name, action: "video", text: "实时画面截图", outcome: "ok", files: [{ name: "截图.jpg", blob: b }] });
-  toast("截图存好了，「事件」里也有一张");
-}
-/** 喇叭按钮：没开声音就开，开着就静音 / 取消静音 */
-function toggleSound(d) {
-  const p = hub.player(d.name);
-  if (p.withAudio) return p.setMuted(!p.muted);
-  p.setMuted(false); pref.set("sound", true); hub.setSound(d.name, true);
-}
-const soundIcon = p => p.withAudio && !p.muted ? "volume-2" : "volume-x";
-const soundTitle = p => !p.withAudio ? "开声音" : p.muted ? "打开声音" : "静音";
+const circ = (ic, title, run, { on, busy, cls = "", expanded } = {}) => h("button", { type: "button", class: `circ ${cls}` + (on ? " on" : ""), title, "aria-label": title,
+  "aria-pressed": on === undefined || expanded !== undefined ? undefined : String(!!on), "aria-expanded": expanded === undefined ? undefined : String(expanded), onclick: run }, busy ? spin() : icon(ic));
+const wide = (ic, text, run, cls = "", busy) => h("button", { type: "button", class: "wbtn " + cls, onclick: run }, busy ? spin() : ic && icon(ic), text);
 
-/** 监控夜视 / 门铃补光灯 / 手机手电。回 ok 才算 */
-async function toggleTorch(d) {
-  const on = !devices.st(d.name).torch;
-  if (control.isPending("torch", d.name)) return;
-  const r = await control.send("torch", d.name, { on }, cams.bell(d.name) ? 30 : 90);
+/** 画面下面那一排：说话、转镜头、补光灯、截图。看以前的时候换成：回到现在、存下来、删掉 */
+function acts(sc, vw) {
+  const { d } = vw, n = d.name, cam = d.kind === "camera", say = cam ? talkButton(sc, d) : null, pend = a => control.isPending(a, n);
+  const rest = sc.region(["vw", "cam", "pending", "status", "prefs"], () => {
+    const sayable = !vw.past && feat(n, "talk");
+    if (say) say.hidden = !sayable;   // 说话的按钮不跟着重画：正按着的时候不能动它
+    if (vw.past) return [wide("", "回到现在", () => vw.live(), "soft"), vw.mode !== "live" && [circ("download", "存下来", () => vw.keep()), vw.mode === "clip" && circ("trash-2", "删掉", () => vw.remove())]];
+    const [t, ic] = lamp(d), light = circ(ic, t, () => toggleTorch(d), { on: !!devices.st(n).torch, busy: pend("torch") });
+    const open = pref.get("padOpen", false);
+    const move = cam ? gimbal.can(n) === true && circ("move", "转镜头", () => pref.set("padOpen", !open), { on: open, expanded: open, cls: "a-move" })
+      : d.kind === "iphone" && circ("move", "转镜头", () => gimbalSheet(d));
+    if (sayable) return [move, light, circ("camera", "截图", () => capture(d))];
+    if (cam) return [wide("camera", "截图", () => capture(d)), move, light];
+    return [wide("camera", "拍照", () => ask(sc, d, "photo", { lens: "back" }), "", pend("photo")), move, light,
+      circ("bell", "让它响铃", () => ask(sc, d, "ring", { seconds: pref.get("secs", 5) }), { busy: pend("ring") })];
+  }, "flat");
+  return h("div", { class: "acts" }, say, rest);
+}
+/** 点开「转镜头」出来的方向盘 */
+function padPanel(sc, vw) {
+  const { d } = vw, g = Gimbal.of(d);
+  if (d.kind !== "camera") return null;
+  return sc.region(["prefs", "cam", "vw"], sub => !vw.past && gimbal.can(d.name) === true && pref.get("padOpen", false) && h("div", { class: "pad-box" }, dpad(g),
+    h("div", { class: "pad-side" }, h("span", {}, "一下转多少"), seg(STEPS, pref.get("gimbalStep", "small"), v => pref.set("gimbalStep", v), { name: "一下转多少", cls: "col" }), padNote(sub, g))));
+}
+const padNote = (sc, g) => sc.region(["gimbal"], () => g.busy ? h("small", { class: "muted" }, "正在转…") : g.note && !/转好|好了|已/.test(g.note) && h("small", { class: "muted" }, firstLine(g.note)));
+
+/** 发一条指令，把结果拿出来看：照片、录音、位置、文字。只是做一下的（响铃、震动）说一声就行 */
+async function ask(sc, d, action, extra = {}, wait) {
+  if (control.isPending(action, d.name)) return;
+  const r = await control.send(action, d.name, extra, wait);
   if (!isOK(r)) return;
-  devices.set(d.name, { torch: on });
-  showBlip(d.name, r);
+  if (["ring", "vibrate"].includes(action)) return toast(firstLine(r.text) || "好了");
+  const e = events.list.find(x => x.target === d.name && x.action === action);
+  if (e && !sc.dead) eventSheet(e); else toast(label(action) + "：" + (firstLine(r.text) || "好了"));
 }
 
-// ───────────────────────── 设备页 ─────────────────────────
+/** 这天、前一天，谁来过。side：电脑版右边那一栏的窄列表 */
+function dayList(sc, vw, side) {
+  const { d } = vw, cards = new Map();
+  let picking = false, shown = vw.day, most = 8;
+  const dots = () => new Set(vw.m.events.filter(isPerson).map(e => fmt.key(e.at)));
+  const card = e => {
+    const k = `${e.name}|${e.labels}|${e.dur}|${e.thumb.length}`;
+    let el = cards.get(k);
+    if (!el) cards.set(k, el = evCard(e, d, { on: false, run: () => vw.playEvent(e), cls: side ? "side" : "" }));
+    const on = !!vw.e && vw.e.name === e.name;
+    el.classList.toggle("on", on); el.setAttribute("aria-pressed", String(on));
+    return el;
+  };
+  const group = day => { const l = vw.marks(day); return [h("div", { class: "evs" }, l.slice(0, most).map(card)), l.length > most && btn(`还有 ${l.length - most} 次`, () => { most += 24; bus.emit("vday"); }, "block soft")]; };
+  sc.on(["vw"], () => { if (vw.day !== shown) { shown = vw.day; most = 8; bus.emit("pick"); } });
+  return h("div", { class: "day-list" },
+    sc.region(["vw", "vday", "mon", "pick"], () => h("div", { class: "day-h" }, h("h2", {}, fmt.dayTitle(dayStart(vw.day))), h("span", { class: "muted" }, side ? sum(vw.marks(vw.day)) : ""),
+      h("button", { type: "button", class: "more", "aria-expanded": String(picking), onclick: () => { picking = !picking; if (!picking && vw.day !== today()) vw.live(); bus.emit("pick"); } }, picking ? "收起" : "别的日子", icon(picking ? "chevron-up" : "chevron-right")))),
+    sc.region(["pick"], () => picking && dayStrip(vw.day, dots(), k => vw.openDay(k))),
+    sc.region(["vw", "vday", "mon"], () => {
+      const now = vw.marks(vw.day), y = new Date(); y.setDate(y.getDate() - 1);
+      const yk = fmt.key(y), before = vw.day === today() ? vw.marks(yk) : [], busy = vw.m.inflight > 0 || !!vw.asking[vw.day];
+      return [now.length ? group(vw.day) : h("p", { class: "nothing" }, busy ? [spin(), " 正在看有没有人来过…"] : vw.m.failed && !vw.m.events.length ? vw.m.note || "没问到，等一会儿再看" : vw.day === today() ? "今天还没人来过" : "这天没人来过，也没动静"),
+        before.length > 0 && [h("div", { class: "day-h" }, h("h2", {}, "昨天"), h("span", { class: "muted" }, side ? sum(before) : "")), group(yk)],
+        h("a", { class: "more all", href: href("feed", d.name) }, "看全部", icon("chevron-right"))];
+    }));
+}
 
-function devicePage(sc, name) {
+/** 手机上的设备页：画面固定在顶上，下面时间条、按钮、谁来过 */
+function devicePage(sc, name, at) {
   const d = devices.get(name);
   if (!d) return null;
-  const cam = d.kind === "camera", c = cams.of(name);
-  if (cam) (async () => {
-    if (!c.at || Date.now() - c.at > 60000) { c.at = Date.now(); await cams.load(name); }
-    if (!sc.dead) gimbal.probe(name);
-  })();
-  const left = [hasVideo(d) && deviceStage(sc, d), hasVideo(d) && cam && gimbalPad(sc, d), cam && talkButton(sc, d), statsRow(sc, d)];
-  const right = [
-    sc.region(["cam", "pending", "status", "prefs"], () => controls(d)),
-    cam && sc.region(["cam"], () => [cams.has(name, "brightness") && cameraImage(d), feat(name, "settings") && bellSettings(d)]),
-    sc.region(["cam", "pending"], () => features(d)),
-    sc.region(["events"], () => {
-      const all = events.of(name);
-      return section("最近", [all.length ? all.slice(0, 4).map(e => eventRow(e)) : h("p", { class: "note pad" }, "还没有记录"),
-        all.length > 4 && h("a", { class: "line tap", href: href("events", name) }, h("span", { class: "grow accent" }, "全部记录"), icon("chevron-right", "faint"))]);
-    }),
-  ];
-  return { title: devices.title(name), parent: "#/", body: h("div", { class: hasVideo(d) ? "cols" : "" }, h("div", { class: "col-a" }, left), h("div", { class: "col-b" }, right)),
-    actions: [iconBtn("ellipsis", "更多", () => deviceMenu(d))] };
-}
-function deviceMenu(d, extra = []) {
-  menu(devices.title(d.name), [...extra,
-    ["检查状态", "refresh-cw", () => control.send("info", d.name, {}, 25)],
-    ["编辑", "pencil", () => deviceEditor(d)],
-    ["从控制台删除", "trash-2", async () => {
-      if (await confirmBox(`从控制台删掉「${devices.title(d.name)}」？`, "只是从这个网页里删掉，那台设备上什么都不会变。", "删除")) {
-        devices.remove(d.name); go("#/");
-      }
-    }, true]]);
+  if (!hasVideo(d)) return setPage(sc, name, "#/");
+  if (desk.matches) return deskPage(sc, d, { at });
+  const vw = openViewer(sc, d, at), title = devices.title(name);
+  const body = h("div", { class: "dv" },
+    h("div", { class: "dv-top" }, h("div", { class: "amb" }, snapImage(sc, name, "amb-img"), h("i", { class: "amb-tint" })),
+      h("header", { class: "dv-head" }, iconBtn("chevron-left", "返回", back, "gl"), h("div", { class: "dv-name" }, h("h1", {}, title), sc.region(["status", "live:" + name], () => warnTag(d))),
+        iconBtn("sliders-horizontal", title + "的设置", () => go(href("d", name, "set")), "gl")),
+      stage(vw, v => v.mode === "live" && h("div", { class: "stage-btns" }, iconBtn(soundIcon(v.p), soundTitle(v.p), () => toggleSound(d), "gl"), iconBtn("expand", "全屏看", () => openLive(d), "gl"))),
+      h("i", { class: "lip" })),
+    h("div", { class: "dv-sheet" }, vw.records && ribbon(vw), acts(sc, vw), padPanel(sc, vw),
+      vw.records ? dayList(sc, vw) : h("div", { class: "pad-x" }, sc.region(["pending", "prefs"], () => phoneTools(sc, d)))));
+  return { title, parent: cameFrom(), body, bare: true, tabs: false, dark: true };
 }
 
-function deviceStage(sc, d) {
-  const n = d.name, p = hub.player(n), host = h("div", { class: "stage" });
-  host.append(snapImage(sc, n), sc.region(["live:" + n, "blip"], () => {
-    host.classList.toggle("on", p.hasFrame);
-    return [
-      p.hasFrame && h("span", { class: "pill live" }, "实时"),
-      !p.hasFrame && h("div", { class: "stage-note" }, p.running ? spin() : icon("video"),
-        h("p", {}, p.note || (p.running ? "连接中…" : "没在播")),
-        !p.running && btn("再试一次", () => hub.start(n), "glass")),
-      blip.name === n && blip.text && h("span", { class: "pill mid" }, blip.text),
-      p.soundBlocked && p.hasFrame && !p.muted && h("span", { class: "pill mid low" }, "点一下画面就有声音"),
-      h("div", { class: "stage-btns" },
-        iconBtn(soundIcon(p), soundTitle(p), () => toggleSound(d), "glass round"),
-        iconBtn("camera", "截图", () => capture(d), "glass round"),
-        iconBtn("expand", "全屏看", () => openLive(d), "glass round")),
-    ];
-  }, "stage-over"));
-  hub.acquire(d, "full"); sc.leave(() => hub.release(d, "full"));
-  p.mount(host);
-  return host;
+// ───────────────────────── 电脑版：左边画面，右边谁来过 ─────────────────────────
+
+/** 首页和设备页共用。home：右边列出每一台的，不然只列这一台的 */
+function deskPage(sc, d, { at, home } = {}) {
+  const n = d.name, vw = openViewer(sc, d, at), g = Gimbal.of(d), title = devices.title(n);
+  const pic = stage(vw), bottom = acts(sc, vw);
+  pic.prepend(h("div", { class: "amb" }, snapImage(sc, n, "amb-img"), h("i", { class: "amb-tint" })));
+  pic.append(
+    sc.region(["vw", "status", "live:" + n], () => {
+      pic.classList.toggle("rewind", vw.past);
+      return [h("h1", {}, vw.e ? `${fmt.hm(vw.e.at)} ${title}${what(vw.e, d)}` : title), !vw.e && warnTag(d), h("span", { class: "grow" }),
+        vw.mode === "live" && [iconBtn(soundIcon(vw.p), soundTitle(vw.p), () => toggleSound(d), "gl"), iconBtn("expand", "全屏看", () => openLive(d), "gl")],
+        !vw.past && iconBtn("sliders-horizontal", title + "的设置", () => go(href("d", n, "set")), "gl")];
+    }, "dk-top"),
+    sc.region(["cam", "vw"], sub => !vw.past && d.kind === "camera" && gimbal.can(n) === true && [dpad(g, "dark"), stepSeg(sub)], "dk-pad"), bottom);
+  const others = devices.list.filter(x => x.name !== n);
+  const main = h("div", { class: "dk-main" }, pic, vw.records && h("div", { class: "dk-rb" }, ribbon(vw, { hour: 62, bar: 42, at: 0.86 })),
+    h("div", { class: "dk-rooms" }, others.map(x => roomCard(sc, x)), home && h("button", { type: "button", class: "room add", onclick: () => deviceEditor() }, icon("plus"), "添加设备")));
+  const side = home ? deskFeed(sc, vw) : vw.records ? dayList(sc, vw, true) : h("div", {}, sc.region(["pending", "prefs"], () => phoneTools(sc, d)));
+  return { title: home ? "家里" : title, parent: home ? undefined : cameFrom(), body: h("div", { class: "dk" }, main, h("aside", { class: "dk-side", "aria-label": "谁来过" }, side)), bare: true };
+}
+/** 电脑版首页右边：今天、昨天，每一台的都列出来 */
+function deskFeed(sc, vw) {
+  const cards = new Map(), rec = recorders();
+  for (const d of rec) Monitor.of(d.name).fresh(30000);
+  sc.every(60000, () => { if (!document.hidden) for (const d of rec) Monitor.of(d.name).fresh(45000); });
+  const refresh = refreshBtn("round");
+  return sc.region(["mon", "vw", "devices"], () => {
+    const y = new Date(); y.setDate(y.getDate() - 1);
+    const all = rec.flatMap(d => Monitor.of(d.name).events.map(e => ({ d, e }))).sort((a, b) => b.e.at - a.e.at);
+    const card = ({ d, e }) => {
+      const k = `${d.name}|${e.name}|${e.labels}|${e.dur}|${e.thumb.length}`;
+      if (!cards.has(k)) cards.set(k, evCard(e, d, { who: true, cls: "side", run: () => d.name === vw.d.name ? vw.playEvent(e) : go(href("d", d.name, "at", e.name)) }));
+      const el = cards.get(k); el.classList.toggle("on", !!vw.e && vw.d.name === d.name && vw.e.name === e.name);
+      return el;
+    };
+    const day = (t, k, first) => { const l = all.filter(x => fmt.key(x.e.at) === k); return (l.length || first) && [h("div", { class: "day-h" }, h("h2", {}, t), h("span", { class: "muted" }, sum(l.map(x => x.e))), first && refresh),
+      l.length ? h("div", { class: "evs" }, l.slice(0, 12).map(card)) : h("p", { class: "nothing" }, rec.some(d => Monitor.of(d.name).inflight) ? [spin(), " 正在看有没有人来过…"] : "今天还没人来过")]; };
+    return [day("今天", today(), true), day("昨天", fmt.key(y)), h("a", { class: "more all", href: "#/feed" }, "看全部", icon("chevron-right"))];
+  });
 }
 
-function statsRow(sc, d) {
-  const cell = (t, v, cls = "") => h("div", {}, h("small", {}, t), h("b", { class: cls }, v));
-  const el = sc.region(["status", "pending", "live:" + d.name], () => {
-    const s = devices.st(d.name), p = devices.presence(d.name), ask = control.isPending("info", d.name);
-    return [cell("状态", ask ? "检查中" : p.label, ask ? "" : "c-" + p.color),
-      cell(s.charging ? "电量 · 充电中" : "电量", s.battery === undefined ? "—" : s.battery + "%", devices.low(d.name) ? "c-red" : ""),
-      cell("上次回应", hub.player(d.name).hasFrame ? "刚刚" : s.seen ? fmt.ago(s.seen) : "—")];
-  }, "card stats");
-  sc.every(30000, el.redraw);
-  return el;
+/** 一台设备的小画面：滚到看得见才播。正常的什么都不写，不对劲才出黄标签 */
+function roomCard(sc, d) {
+  const n = d.name, p = hub.player(n), pic = h("div", { class: "room-pic" }, h("span", { class: "no" }, icon(KINDS[d.kind].icon)), snapImage(sc, n));
+  liveTile(sc, d, pic, () => pic);
+  sc.on(["live:" + n], () => pic.classList.toggle("on", p.hasFrame)); pic.classList.toggle("on", p.hasFrame);
+  return h("a", { class: "room", href: href("d", n) }, pic, h("i", { class: "shade" }), h("b", {}, devices.title(n)), sc.region(["status", "live:" + n], () => warnTag(d), "room-warn"));
 }
-
-/** 控制中心那样的圆按钮 */
-const tile = (title, ic, run, { on = false, color = "blue", busy = false } = {}) =>
-  h("button", { type: "button", class: "tile" + (on ? " on c-" + color : ""), "aria-pressed": on ? "true" : undefined, onclick: run },
-    h("span", { class: "disc" }, busy ? spin() : icon(ic)), title);
-
-function controls(d) {
-  const n = d.name, cam = d.kind === "camera", c = cams.of(n), st = devices.st(n), bell = cams.bell(n), secs = pref.get("secs", 5);
-  const pend = a => control.isPending(a, n), set = k => c.busy.has(k);
-  const send = (a, extra, wait) => () => control.send(a, n, extra, wait);
-  const make = {
-    photo: () => tile("拍照", "camera", send("photo", { lens: "back" }), { busy: pend("photo") }),
-    front: () => tile("前摄", "switch-camera", send("photo", { lens: "front" })),
-    audio: () => tile(`录音 ${secs} 秒`, "mic", send("audio", { seconds: secs }), { busy: pend("audio") }),
-    ring: () => tile(`响铃 ${secs} 秒`, "bell", send("ring", { seconds: secs }), { busy: pend("ring") }),
-    torch: () => {
-      const [t, ic, color] = bell ? ["补光灯", st.torch ? "lightbulb" : "lightbulb-off", "yellow"]
-        : cam ? ["夜视", "moon-star", "indigo"] : ["手电", st.torch ? "flashlight" : "flashlight-off", "yellow"];
-      return tile(t, ic, () => toggleTorch(d), { on: !!st.torch, color, busy: pend("torch") });
-    },
-    led: () => tile("指示灯", c.state.led ? "lightbulb" : "lightbulb-off", () => cams.set(n, { led: !c.state.led }, "led", { led: !c.state.led }),
-      { on: !!c.state.led, color: "yellow", busy: set("led") }),
-    flip: () => tile("上下翻转", "flip-vertical-2", async () => {
-      // 翻转是切一下（一直发 true）；门铃读得到现在翻没翻，监控读不到
-      const r = await cams.set(n, { flip: true }, "flip", typeof c.state.flip === "boolean" ? { flip: !c.state.flip } : {});
-      if (r && r.ok === true) showBlip(n, r);
-    }, { on: c.state.flip === true, busy: set("flip") }),
-    quality: () => tile(c.state.hd ? "高清" : "标清", "tv", async () => {
-      const r = await cams.set(n, { hd: !c.state.hd }, "hd", { hd: !c.state.hd });
-      if (r && r.ok === true) showBlip(n, r);
-    }, { on: !!c.state.hd, busy: set("hd") }),
-    mirror: () => tile("左右镜像", "flip-horizontal-2", () => cams.set(n, { mirror: true }, "mirror"), { busy: set("mirror") }),
-    synctime: () => tile("对时", "history", () => cams.set(n, { sync_time: true }, "sync"), { busy: set("sync") }),
-    location: () => tile("定位", "map-pin", send("location"), { busy: pend("location") }),
-    vibrate: () => tile("震动", "vibrate", send("vibrate", { ms: 800 }), { busy: pend("vibrate") }),
-    info: () => tile("信息", "info", send("info", {}, 25), { busy: pend("info") }),
-    update: () => tile("更新", "circle-arrow-down", send("update", {}, 300), { busy: pend("update") }),
+/** 看得见 + 允许自动播，才接上直播；host() 说画布放哪儿 */
+function liveTile(sc, d, watch, host) {
+  if (!hasVideo(d)) return;
+  let on = false, seen = false;
+  const check = () => {
+    const want = seen && autoplay(d);
+    if (want === on) return;
+    on = want;
+    if (want) { hub.acquire(d, "tile"); hub.player(d.name).mount(host()); } else hub.release(d, "tile");
   };
-  const acts = KINDS[d.kind].actions.filter(a => !cam || cams.has(n, a) || ["torch", "info"].includes(a) && !c.state.features);
-  return section("控制", [h("div", { class: "tiles" }, acts.map(a => make[a]())),
-    acts.includes("audio") && h("div", { class: "line" }, h("span", { class: "grow" }, "时长"),
-      seg([[5, "5 秒"], [10, "10 秒"], [30, "30 秒"], [60, "60 秒"]], secs, v => pref.set("secs", v), { name: "时长" }))],
-  cam && (c.state.note || "监控通过家里电脑上的桥接程序控制。夜视红外没人看 60 秒会自动关，省电。翻转、镜像是切换，点一下变一次。对时 = 把家里电脑的时间写进监控（桥接每 6 小时也会自动对一次）。"));
+  const io = new IntersectionObserver(es => { seen = es[es.length - 1].isIntersecting; check(); }, { rootMargin: "60px" });
+  io.observe(watch); sc.on(["prefs", "status"], check);
+  sc.leave(() => { io.disconnect(); if (on) hub.release(d, "tile"); });
 }
 
-function cameraImage(d) {
-  const n = d.name, c = cams.of(n);
-  const s = (t, k) => slider(t, c.state[k] ?? 50, v => cams.set(n, { [k]: v }, k, { [k]: v }), { busy: c.busy.has(k) });
-  return section("画面", [s("亮度", cams.brightKey(n)), s("对比度", "contrast")],
-    c.loaded ? "松手就发给监控。默认都是 50。" : "正在读监控现在的设置…（读不到就先显示 50）");
+// ───────────────────────── 一台设备的设置 ─────────────────────────
+
+const rowGo = (title, value, run, busy) => h("button", { type: "button", class: "line tap", onclick: run }, h("span", { class: "grow" }, title), busy && spin(), value && h("span", { class: "muted val" }, value), icon("chevron-right", "faint"));
+const rowDo = (title, text, run, busy, sub) => h("div", { class: "line" }, titled(title, sub), busy ? spin() : btn(text, run, "small soft"));
+
+/** 安卓、iPhone 能做的别的事 */
+function phoneTools(sc, d) {
+  const n = d.name, s = pref.get("secs", 5), has = a => KINDS[d.kind].actions.includes(a), pend = a => control.isPending(a, n);
+  const t = (a, title, ic, extra, wait) => has(a === "photo" ? "front" : a) && h("button", { type: "button", class: "tile", onclick: () => ask(sc, d, a, extra, wait) }, h("span", { class: "disc" }, pend(a) ? spin() : icon(ic)), title);
+  return section("还能让它做", [h("div", { class: "tiles" }, t("photo", "前面拍一张", "switch-camera", { lens: "front" }), t("audio", `录 ${s} 秒音`, "mic", { seconds: s }), t("ring", `响 ${s} 秒`, "bell", { seconds: s }),
+    t("location", "在哪里", "map-pin"), t("vibrate", "震一下", "vibrate", { ms: 800 }), t("info", "它怎么样", "info", {}, 25)),
+  h("div", { class: "line wrap" }, h("span", { class: "grow" }, "录音、响铃多久"), seg([[5, "5"], [10, "10"], [30, "30"], [60, "60 秒"]], s, v => pref.set("secs", v), { name: "录音、响铃多久" }))]);
 }
 
-function bellSettings(d) {
-  const n = d.name, c = cams.of(n), st = c.state;
-  const set = (k, v) => cams.set(n, { [k]: v }, k, { [k]: v });
-  const flag = (t, k) => onOff(t, st[k], v => set(k, v), { busy: c.busy.has(k) });
-  const bar = (t, k, o = {}) => slider(t, st[k], v => set(k, v), { busy: c.busy.has(k), ...o });
-  return section("门铃设置", [
-    flag("人体侦测", "human_detect"), flag("移动侦测", "motion"), bar("侦测灵敏度", "motion_sens"),
-    h("a", { class: "line tap", href: href("d", n, "zones") }, h("span", { class: "grow" }, "侦测区域"), c.busy.has("zones") && spin(),
-      h("span", { class: "muted" }, st.zones ? (st.zones.length ? `${st.zones.length} 个框` : "整个画面") : "未知"), icon("chevron-right", "faint")),
-    bar("门铃音量", "ring_volume"), bar("门口收音音量", "mic_gain", { max: 200, unit: "%", fallback: 100 }),
-    flag("彩色夜视", "color_night"), flag("人形追踪", "track"), flag("追完回原位", "guard"),
-  ], c.reply || "人体侦测是总开关，关了不侦测有人来（按门铃不受影响）。追完回原位 = 追踪停下约 10 秒后云台转回原来的位置。门口收音音量是家里电脑转发声音时放大 / 调小（100% = 原样），马上生效。门铃睡着时改的设置下次叫醒自动生效。");
+function setPage(sc, name, parent = href("d", name)) {
+  const d = devices.get(name);
+  if (!d) return null;
+  const n = name, cam = d.kind === "camera", c = cams.of(n), g = Gimbal.of(d), title = devices.title(n);
+  if (cam) { if (!c.at || Date.now() - c.at > 15000) { c.at = Date.now(); cams.load(n).then(() => { if (!sc.dead) gimbal.probe(n); }); } else gimbal.probe(n); }
+
+  // 顶上的画面：调了马上看得到
+  const p = hub.player(n), pic = h("div", { class: "stage" }, snapImage(sc, n));
+  if (hasVideo(d)) {
+    liveTile(sc, d, pic, () => pic);
+    pic.append(sc.region(["live:" + n, "blip"], () => { pic.classList.toggle("on", p.hasFrame); return [blip.name === n && blip.text && h("span", { class: "pill mid" }, blip.text), !p.hasFrame && p.running && h("div", { class: "stage-note" }, spin())]; }, "stage-over"));
+  }
+  const set = (k, v) => cams.set(n, { [k]: v }, k, { [k]: v }), has = a => cams.has(n, a), known = a => !!c.state.features && has(a);
+  const flag = (t, k, o = {}) => { const v = c.state[k], f = x => (o.set || (x => set(k, x)))(x); return typeof v === "boolean" ? toggle(t, v, f, { busy: c.busy.has(o.busy || k) }) : onOff(t, v, f, { busy: c.busy.has(o.busy || k) }); };
+  const bar = (t, k, o = {}) => slider(t, c.state[k], v => set(k, v), { busy: c.busy.has(k), ...o });
+  const door = () => feat(n, "settings");
+  const flip = async () => {   // 翻转是切一下（一直发 true）；门铃读得到现在翻没翻，监控读不到
+    const r = await cams.set(n, { flip: true }, "flip", typeof c.state.flip === "boolean" ? { flip: !c.state.flip } : {});
+    if (r && r.ok === true) showBlip(n, r);
+  };
+  const hd = async v => { const r = await cams.set(n, { hd: v }, "hd", { hd: v }); if (r && r.ok === true) showBlip(n, r); };
+
+  const look = () => [
+    has("brightness") && !door() && [bar("亮度", cams.brightKey(n)), bar("对比度", "contrast")],
+    known("quality") && flag("更清楚（1080P）", "hd", { set: hd }),
+    has("flip") && (typeof c.state.flip === "boolean" ? toggle("上下翻转", c.state.flip, flip, { busy: c.busy.has("flip") }) : rowDo("上下翻转", "翻一下", flip, c.busy.has("flip"))),
+    has("mirror") && !door() && rowDo("左右翻转", "翻一下", () => cams.set(n, { mirror: true }, "mirror"), c.busy.has("mirror")),
+    door() && flag("晚上也看彩色", "color_night"),
+    has("led") && !door() && flag("机身上的小灯", "led")];
+  const body = [
+    hasVideo(d) && h("div", { class: "set-pic" }, pic),
+    cam && sc.region(["cam"], () => {
+      const rows = clean(look());
+      return [rows.length > 0 && section("画面", rows, door() ? "" : "松手就生效。亮度、对比度平常都是 50。翻转点一下变一次。"),
+        door() && section("有人来", [flag("有人来就录", "human_detect"), flag("有动静就录", "motion"), bar("多灵敏", "motion_sens"),
+          rowGo("看哪些地方", c.state.zones ? (c.state.zones.length ? `${c.state.zones.length} 个框` : "整个画面") : "", () => go(href("d", n, "zones")), c.busy.has("zones")),
+          flag("镜头跟着人转", "track"), flag("跟完转回原位", "guard")], "关掉「有人来就录」以后，有人来不会录；按门铃不受影响。门铃睡着时改的，下次醒来自动生效。「跟完转回原位」要等人走开大约 10 秒。"),
+        door() && section("声音", [bar("门铃音量", "ring_volume"), bar("门口收音", "mic_gain", { max: 200, unit: "%", fallback: 100 })], "门口收音：听门口的声音时放大还是调小，100% 是原样，马上生效。"),
+        gimbal.can(n) === true && section("转镜头", [h("div", { class: "line" }, h("span", { class: "grow" }, "一下转多少"), stepSeg(sc)),
+          sc.region(["gimbal"], () => rowGo("检查镜头转动", "", async () => {
+            if (await confirmBox("检查镜头转动？", "门铃会自己上下左右转一圈，大约 1 分钟，这会儿先别按方向键。", "开始", false)) { const r = await g.run("selfcheck", 60); if (isOK(r)) toast(firstLine(r.text) || "转好了"); }
+          }, g.busy))], "检查时门铃会自己上下左右转一圈，大约 1 分钟，这会儿先别按方向键。")];
+    }),
+    d.kind === "android" && section("有人来", rowGo("有人来就录、提醒", "", () => go(href("d", n, "monitor")))),
+    (d.kind === "android" || d.kind === "iphone") && sc.region(["pending", "prefs"], () => phoneTools(sc, d)),
+    sc.region(["cam", "pending", "status"], () => {
+      const s = devices.st(n), pend = a => control.isPending(a, n);
+      return section("这台设备", [
+        s.battery !== undefined && line("电量", s.battery + "%" + (s.charging ? "，充着电" : "")),
+        rowGo("上次回应", pend("info") ? "" : devices.presence(n).id === "noAnswer" ? "刚才没回应" : s.seen ? fmt.ago(s.seen) : "还没问过", () => ask(sc, d, "info", {}, 25), pend("info")),
+        rowGo("改名字和口令", "", () => deviceEditor(d)),
+        cam && (!cams.bell(n) || has("record")) && rowGo("录像", "", () => recSettings(d)),
+        cam && has("synctime") && !door() && rowDo("对时间", "对一下", async () => { const r = await cams.set(n, { sync_time: true }, "sync"); if (isOK(r)) toast("时间对好了"); }, c.busy.has("sync")),
+        d.kind === "android" && rowGo("有没有新版本", "", () => ask(sc, d, "update", { check: true }, 60), pend("update")),
+        d.kind === "android" && rowGo("装新版本", "", () => ask(sc, d, "update", {}, 300)),
+        d.kind === "android" && rowGo("测测认人有多快", "大约 1 分钟", () => ask(sc, d, "bench", {}, 180), pend("bench")),
+        rowGo("最近做过的", "", () => go(href("events", n))),
+      ], cam ? c.state.note || "通过家里的电脑控制，电脑要开着。" : "");
+    }),
+    btn("从家里删掉", async () => {
+      if (await confirmBox(`从家里删掉「${title}」？`, "只是从这个网页里删掉，那台设备上什么都不会变。", "删掉")) { devices.remove(n); go("#/"); }
+    }, "block del"),
+  ];
+  return { title: hasVideo(d) ? title + "的设置" : title, parent, body: h("div", { class: "narrow" }, body), tabs: false, mid: true };
 }
 
-function features(d) {
-  const n = d.name, cam = d.kind === "camera", bell = cams.bell(n), to = p => () => go(href("d", n, p));
-  const rows = [
-    cam && bell && feature("门口记录", "有人来时的截图和录像", "door-open", "blue", to("door")),
-    (d.kind === "android" || cam && (!bell || cams.has(n, "record"))) && feature("录像回放",
-      cam ? (bell ? "有人来录的、全天录像" : "家里电脑录的") : "移动侦测录的，按时间看", "film", "red", to("playback")),
-    d.kind === "android" && feature("移动侦测", "开关、灵敏度、区域、提醒", "footprints", "orange", to("monitor")),
-    d.kind === "iphone" && feature("云台", "大疆 OM：转动、回中", "move-3d", "purple", () => gimbalSheet(d)),
-    d.kind === "android" && feature("查更新", "只看有没有新版本，不装", "refresh-cw", "teal", () => control.send("update", n, { check: true }, 60), control.isPending("update", n)),
-    d.kind === "android" && feature("模型测速", "大约 1 分钟", "gauge", "green", () => control.send("bench", n, {}, 180), control.isPending("bench", n)),
-  ].filter(Boolean);
-  return rows.length ? section("功能", rows) : [];
-}
-
-// ───────────────────────── 云台、对讲 ─────────────────────────
-
-function dpad(g) {
-  const b = (x, y, cls, ic, t) => h("button", { type: "button", class: cls, "aria-label": t, title: t, onclick: () => g.tap(x, y) }, icon(ic));
-  const keys = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
-  return h("div", { class: "dpad", role: "group", "aria-label": "云台方向", onkeydown: e => {
-    if (keys[e.key]) { e.preventDefault(); if (!e.repeat) g.tap(...keys[e.key]); }
-  } }, b(0, 1, "up", "chevron-up", "往上"), b(-1, 0, "left", "chevron-left", "往左"), b(1, 0, "right", "chevron-right", "往右"), b(0, -1, "down", "chevron-down", "往下"));
-}
-const stepSeg = sc => sc.region(["prefs"], () => seg(Object.entries(GIMBAL_STEPS).map(([k, v]) => [k, v[0]]), pref.get("gimbalStep", "small"),
-  v => pref.set("gimbalStep", v), { name: "一下转多少" }));
-
-/** 门铃画面下面的方向键：桥接说能转才有 */
-function gimbalPad(sc, d) {
-  const g = Gimbal.of(d);
-  const box = h("div", { class: "card gimbal" }, dpad(g), h("div", { class: "gimbal-side" },
-    h("small", { class: "muted" }, "点一下转一小步，不点就停"), stepSeg(sc),
-    sc.region(["gimbal"], () => [g.busy ? h("p", { class: "note" }, spin(), " 转动中…") : g.note && h("p", { class: "note" }, firstLine(g.note)),
-      btn("自检", async () => {
-        if (await confirmBox("云台自检？", "门铃会自己上下左右转一圈，大约 1 分钟，这会儿别按方向键。", "开始自检", false)) g.run("selfcheck", 60);
-      }, "small", { disabled: g.busy })])));
-  const show = () => { box.hidden = gimbal.can(d.name) !== true; };
-  sc.on(["cam"], show); show();
-  return box;
-}
 /** iPhone 上的大疆 OM */
 function gimbalSheet(d) {
   const g = Gimbal.of(d);
-  sheet("云台 · " + devices.title(d.name), sc => [
-    h("div", { class: "gimbal" }, dpad(g), h("div", { class: "gimbal-side" }, h("small", { class: "muted" }, "点一下转一小步，不点就停"), stepSeg(sc))),
+  sheet("转镜头", sc => [
+    h("div", { class: "gimbal" }, dpad(g), h("div", { class: "gimbal-side" }, h("small", { class: "muted" }, "点一下转多少"), stepSeg(sc, "col"))),
     sc.region(["gimbal"], () => [
-      h("div", { class: "row" }, [["回中", "center"], ["连接", "connect"], ["状态", "status"]].map(([t, a]) => btn(t, () => g.run(a), "", { disabled: g.doing > 0 })),
+      h("div", { class: "row" }, [["回中", "center"], ["连接", "connect"], ["看状态", "status"]].map(([t, a]) => btn(t, () => g.run(a), "", { disabled: g.doing > 0 })),
         btn("停", () => g.run("stop"), "danger")),
-      g.busy ? h("p", { class: "note" }, spin(), " 等对方回话…") : g.note && h("p", { class: "note pre" }, g.note)]),
-    h("p", { class: "foot" }, "大疆 OM 手持云台，要那台 iPhone 上的小橘遥控开着、云台连着。连不上先点「连接」。"),
+      g.busy ? h("p", { class: "note" }, spin(), " 等它回话…") : g.note && h("p", { class: "note pre" }, g.note)]),
+    h("p", { class: "foot" }, "用的是大疆手持云台：那台 iPhone 要开着小橘遥控、连着云台。转不动先点「连接」。"),
   ]);
 }
 
-/** 按住说话（前门门铃） */
-function talkButton(sc, d) {
-  const n = d.name, text = h("span", {}, "按住说话"), bar = h("i", {}), note = h("p", { class: "note" });
-  const b = h("button", { type: "button", class: "talk", oncontextmenu: e => e.preventDefault() }, icon("mic"), text, bar);
-  const start = () => talk.start(n), stop = () => talk.stop();
-  b.addEventListener("pointerdown", e => { if (e.button) return; try { b.setPointerCapture(e.pointerId); } catch { /* */ } start(); });
-  for (const t of ["pointerup", "pointercancel", "lostpointercapture", "blur"]) b.addEventListener(t, stop);
-  b.addEventListener("keydown", e => { if ((e.key === " " || e.key === "Enter") && !e.repeat) { e.preventDefault(); start(); } });
-  b.addEventListener("keyup", stop);
-  const box = h("div", { class: "card pad" }, b, note);
-  const show = () => {
-    box.hidden = !feat(n, "talk");
-    b.classList.toggle("on", talk.phase === "talking");
-    text.textContent = { idle: "按住说话", connecting: "正在接通…", talking: "正在说话，松手结束" }[talk.phase];
-    note.textContent = talk.phase === "idle" ? talk.note : "";
-  };
-  sc.on(["cam", "talk"], show); show();
-  sc.on(["talkLevel"], () => { bar.style.transform = `scaleX(${talk.level})`; });
-  sc.leave(stop);
-  return box;
-}
-
-// ───────────────────────── 全屏实时 ─────────────────────────
+// ───────────────────────── 全屏 ─────────────────────────
 
 function openLive(d) {
   // 全屏、横屏都要在点击里请求；iPhone 的浏览器不支持网页全屏，那就铺满网页
@@ -281,14 +285,12 @@ function openLive(d) {
 function livePage(sc, name) {
   const d = devices.get(name);
   if (!d || !hasVideo(d)) return null;
-  const p = hub.player(name), cam = d.kind === "camera", topics = ["live:" + name, "status", "prefs", "blip", "pending"];
-  const pic = h("div", { class: "lf-pic" }), box = h("div", { class: "lf" }, pic);
-  let showStats = pref.get("liveStats", false);
-
+  const p = hub.player(name), cam = d.kind === "camera", topics = ["live:" + name, "status", "prefs", "blip", "pending", "cam"];
+  const pic = h("div", { class: "lf-pic" }), view = h("div", { class: "lf-view" }, pic), box = h("div", { class: "lf" + (cam ? "" : " tall") }, snapImage(sc, name, "amb-img"), h("i", { class: "amb-tint" }), view);
   // 捏合 / 滚轮放大，双击还原
   const z = { k: 1, x: 0, y: 0 }, pts = new Map();
   const apply = () => {
-    const mx = box.clientWidth * (z.k - 1) / 2, my = box.clientHeight * (z.k - 1) / 2;
+    const mx = view.clientWidth * (z.k - 1) / 2, my = view.clientHeight * (z.k - 1) / 2;
     z.x = Math.max(-mx, Math.min(mx, z.x)); z.y = Math.max(-my, Math.min(my, z.y));
     pic.style.transform = `translate(${z.x}px,${z.y}px) scale(${z.k})`;
   };
@@ -327,47 +329,48 @@ function livePage(sc, name) {
   };
   const lens = v => { pref.set("lens", v); if (v === "front") devices.set(name, { torch: false }); p.adjust({ lens: v }); };
 
+  const shot = () => { capture(d); box.classList.remove("flash"); void box.offsetWidth; box.classList.add("flash"); };
+  const key2 = (cls, ic, t, run, o = {}) => h("button", { type: "button", class: "lf-key " + cls + (o.on ? " lit" : ""), "aria-label": t, title: t, "aria-pressed": o.on === undefined ? undefined : String(o.on), disabled: !!o.disabled, onclick: run },
+    h("span", {}, o.busy ? spin() : icon(ic)), h("b", {}, t));
+  const say = talkButton(sc, d, "lf-talk");
+
   pic.append(snapImage(sc, name));
+  view.append(sc.region(topics, () => {
+    pic.classList.toggle("on", p.hasFrame);
+    return [!p.hasFrame && h("div", { class: "stage-note" }, p.running ? spin() : icon("video"), h("p", {}, p.note || "正在连…"),
+      !p.running && btn("再试一次", () => hub.start(name), "glass")),
+    (p.tip || blip.name === name && blip.text) && h("span", { class: "pill mid" }, p.tip || blip.text)];
+  }, "lf-mid"));
   box.append(
-    sc.region(topics, () => {
-      pic.classList.toggle("on", p.hasFrame);
-      return [!p.hasFrame && h("div", { class: "stage-note" }, p.running ? spin() : icon("video"), h("p", {}, p.note || "连接中…"),
-        !p.running && btn("再试一次", () => hub.start(name), "glass")),
-      (p.tip || blip.name === name && blip.text) && h("span", { class: "pill mid" }, p.tip || blip.text)];
-    }, "lf-mid"),
-    h("div", { class: "lf-top" },
-      iconBtn("x", "退出全屏", () => back(), "glass round"),
-      h("div", { class: "grow" }, h("b", {}, devices.title(name)), sc.region(["live:" + name, "stat:" + name], () => h("small", {}, p.hasFrame ? "实时 " + clock(Date.now() - p.startedAt) : p.running ? "连接中" : "没在播"))),
-      iconBtn("chart-column", "看数据", () => { showStats = !showStats; pref.set("liveStats", showStats); bus.emit("live:" + name); }, "glass round")),
-    sc.region(["live:" + name, "stat:" + name], () => showStats && h("div", { class: "lf-stats" }, [
+    h("div", { class: "lf-top" }, iconBtn("x", "退出全屏", () => back(), "gl"), h("h1", {}, devices.title(name)),
+      iconBtn("sliders-horizontal", "画面设置", () => liveSettings(d, lens), "gl"),
+      sc.region(["live:" + name], () => iconBtn(soundIcon(p), soundTitle(p), () => toggleSound(d), "gl"))),
+    sc.region(["live:" + name, "stat:" + name, "prefs"], () => pref.get("liveStats", false) && h("div", { class: "lf-stats" }, [
       ["线路", p.route || "—"], ["编码", p.codec || "—"], ["画面", p.canvas.width ? `${p.canvas.width}×${p.canvas.height}` : "—"], ["帧率", `${p.fps} 帧/秒`],
-      ["码率", p.kbps >= 1000 ? `${(p.kbps / 1000).toFixed(1)} Mbps` : `${p.kbps} kbps`], ["缓冲", p.withAudio ? `${p.delay} 毫秒` : "没开声音"],
+      ["网速", p.kbps >= 1000 ? `${(p.kbps / 1000).toFixed(1)} Mbps` : `${p.kbps} kbps`], ["缓冲", p.withAudio ? `${p.delay} 毫秒` : "没开声音"],
+      ["看了", p.hasFrame ? clock(Date.now() - p.startedAt) : "—"],
     ].map(([a, b]) => h("div", {}, h("span", {}, a), h("b", {}, b))))),
-    sc.region(topics, () => {
-      const on = !!devices.st(name).torch, bell = cams.bell(name);
-      return [
-        iconBtn(soundIcon(p), soundTitle(p), () => toggleSound(d), "bar"),
-        h("button", { type: "button", class: "bar" + (on ? " lit" : ""), title: bell ? "补光灯" : cam ? "夜视" : "手电", "aria-label": bell ? "补光灯" : cam ? "夜视" : "手电",
-          "aria-pressed": String(on), disabled: !cam && pref.get("lens", "back") === "front", onclick: torch },
-        control.isPending("torch", name) ? spin() : icon(bell ? "lightbulb" : cam ? "moon-star" : "flashlight")),
-        iconBtn("camera", "截图", () => { capture(d); box.classList.remove("flash"); void box.offsetWidth; box.classList.add("flash"); }, "bar big"),
-        !cam && iconBtn("switch-camera", "换镜头", () => lens(pref.get("lens", "back") === "back" ? "front" : "back"), "bar"),
-        iconBtn("sliders-horizontal", "画面设置", () => liveSettings(d, lens), "bar"),
-      ];
-    }, "lf-bar"));
+    sc.region(["cam"], () => cam && gimbal.can(name) === true && dpad(Gimbal.of(d), "dark"), "lf-pad"),
+    h("div", { class: "lf-bar" }, say, sc.region(topics, () => {   // 说话的按钮不跟着重画：正按着的时候不能动它
+      const on = !!devices.st(name).torch, [t, ic] = lamp(d), sayable = feat(name, "talk");
+      say.hidden = !sayable;
+      const light = key2("k1", ic, t, torch, { on, busy: control.isPending("torch", name), disabled: !cam && pref.get("lens", "back") === "front" });
+      return sayable ? [light, key2("k2", "camera", "截图", shot)]
+        : [light, key2("big", "camera", "截图", shot), cam ? h("span", { class: "lf-key k2" }) : key2("k2", "switch-camera", "换镜头", () => lens(pref.get("lens", "back") === "back" ? "front" : "back"))];
+    }, "flat")));
+  if (cam) { if (!cams.of(name).loaded) cams.load(name); gimbal.probe(name); }
   hub.acquire(d, "full"); sc.leave(() => hub.release(d, "full"));
   p.mount(pic); wake();
   sc.leave(() => { if (openLive.fs && document.fullscreenElement) document.exitFullscreen().catch(() => {}); openLive.fs = false; });
   return { title: devices.title(name), parent: href("d", name), overlay: box };
 }
-const clock = ms => { const s = Math.max(0, Math.floor(ms / 1000)); return s >= 3600 ? `${Math.floor(s / 3600)}:${p2(Math.floor(s / 60) % 60)}:${p2(s % 60)}` : `${p2(Math.floor(s / 60))}:${p2(s % 60)}`; };
 
 function liveSettings(d, lens) {
-  const n = d.name, p = hub.player(n);
+  const n = d.name, p = hub.player(n), stats = () => toggle("显示网速和线路", pref.get("liveStats", false), v => pref.set("liveStats", v));
   const set = (k, v, sent = { [k]: v }) => { pref.set(k, v); p.adjust(sent); };
   sheet("画面设置", sc => sc.region(["prefs", "live:" + n], () => {
-    const sound = h("div", { class: "card" }, toggle("声音", livePrefs.sound, v => { pref.set("sound", v); hub.setSound(n, v); }));
-    if (d.kind === "camera") return [sound, h("p", { class: "foot" }, "监控的清晰度和帧率是固定的（1280×720，大约 14 帧/秒）。")];
+    const sound = h("div", { class: "card" }, toggle("声音", livePrefs.sound, v => { pref.set("sound", v); hub.setSound(n, v); }), stats());
+    if (d.kind === "camera") return [sound, h("p", { class: "foot" }, "两个手指捏合能放大，点两下还原。")];
     return [
       p.tip && h("p", { class: "note" }, p.tip),
       section("镜头", h("div", { class: "line" }, seg([["back", "后置"], ["front", "前置"]], pref.get("lens", "back"), lens, { wide: true, name: "镜头" }))),
@@ -380,172 +383,15 @@ function liveSettings(d, lens) {
       ]),
       section("显示", [toggle("上下翻转", pref.get("flip", false), v => set("flip", v)), toggle("印日期时间", pref.get("stamp", true), v => set("stamp", v))]),
       sound,
-      h("div", { class: "card" }, toggle("兼容模式（JPEG）", pref.get("compat", false), v => set("compat", v, { codec: v ? "jpeg" : "h264" }))),
-      h("p", { class: "foot" }, "声音和画面同步，按网络情况自动缓冲 0.1～0.6 秒，改声音会重新连接。兼容模式费流量、没那么流畅，H.264 画面不对时才用。"),
+      h("div", { class: "card" }, toggle("兼容模式", pref.get("compat", false), v => set("compat", v, { codec: v ? "jpeg" : "h264" }))),
+      h("p", { class: "foot" }, "两个手指捏合能放大，点两下还原。改声音会重新连一下。画面花了、不动的时候再开兼容模式，它更费流量。"),
     ];
   }));
 }
 
-// ───────────────────────── 录像回放 ─────────────────────────
+// ───────────────────────── 录像设置 ─────────────────────────
 
-const byDay = (list, at) => {
-  const out = [];
-  for (const e of list) { const t = fmt.dayTitle(at(e)); if (out.length && out[out.length - 1][0] === t) out[out.length - 1][1].push(e); else out.push([t, [e]]); }
-  return out;
-};
-const piece = o => ({ name: o.name || "", at: Number(o.at) || 0, dur: Number(o.dur) || 0, end: (Number(o.at) || 0) + (Number(o.dur) || 0), path: o.path || "", live: !!o.live });
-const dayStart = key => { const [y, m, d] = key.split("-").map(Number); return new Date(y, m - 1, d); };
-
-function playbackPage(sc, name) {
-  const d = devices.get(name);
-  if (!d) return null;
-  const m = new Monitor(name), cam = d.kind === "camera", today = fmt.key(new Date());
-  let tab = "events", sel = null, seg_ = null, fail = "", head = 0, play = null, playing = false;
-  let rec = { day: today, segments: [], events: [], days: [today] }, recBusy = false, recLoaded = false, recNote = "";
-  const draw = () => bus.emit("pb");
-  const stop = () => { if (play) play.end(); play = null; playing = false; video.replaceChildren(); };
-
-  // 放：video 单独一层，不跟着重画
-  const video = h("div", { class: "pb-video" });
-  const status = s => { note = s; draw(); };
-  let note = "";
-  const mount = (v, sub) => { playing = true; video.replaceChildren(v); v.play().catch(() => {}); draw(); return sub; };
-
-  async function playEvent(e) {
-    stop(); seg_ = null; head = 0; sel = e; fail = ""; note = "";
-    if (!e.video && !e.sound) { fail = "这段只有截图，没有录像"; return draw(); }
-    draw();
-    const got = await m.open(e);
-    if (sc.dead || sel !== e) { if (got && got.blob) URL.revokeObjectURL(got.url); return; }
-    if (!got) { fail = m.note || "打不开这段"; return draw(); }
-    play = new Scope();
-    if (e.sound) {
-      play.leave(() => { if (got.blob) URL.revokeObjectURL(got.url); });
-      mount(h("audio", { controls: true, autoplay: true, src: got.url }));
-    } else mount(clipVideo(play, got, () => m.fetch(e), status));
-  }
-  async function playSegment(s, offset) {
-    stop(); sel = null; seg_ = s; fail = ""; note = ""; head = s.at + offset; draw();
-    if (!s.path) {   // 手里的列表是之前拉的，可能已经传好了：重新问一次
-      await loadDay(rec.day);
-      if (sc.dead || seg_ !== s) return;
-      const now = rec.segments.find(x => x.name === s.name);
-      if (now) s = seg_ = now;
-    }
-    if (!s.path) { fail = s.live ? "这一段还在录，录完（最多 10 分钟）传上云盘就能看" : "这一段还在往云盘传，等一会儿再点"; return draw(); }
-    let url = null;
-    try { url = await cloud.streamURL(s.path); } catch { /* 下面说 */ }
-    if (sc.dead || seg_ !== s) return;
-    if (!url) { fail = "云盘打不开这一段，点刷新再试"; return draw(); }
-    const sub = play = new Scope();
-    const v = clipVideo(sub, { url }, async () => {
-      try { const b = await cloud.read(s.path); return b && { url: URL.createObjectURL(b), blob: b }; } catch { return null; }
-    }, status);
-    v.addEventListener("loadedmetadata", () => { const at = head - s.at; if (at > 1000) v.currentTime = Math.min(at / 1000, Math.max(0, (v.duration || Infinity) - 1)); });
-    v.addEventListener("timeupdate", () => { if (!v.seeking && v.currentTime > 0) { head = s.at + v.currentTime * 1000; moveHead(); } });
-    v.addEventListener("ended", () => {   // 后面紧接着（隔不到 1 分钟）还有就接着放
-      const next = rec.segments.find(x => x.at > s.at);
-      if (!sub.dead && next && next.at - s.end < 60000) playSegment(next, 0);
-    });
-    mount(v);
-  }
-  function playAt(t) {
-    const s = rec.segments.find(x => x.at <= t && t < x.end) || rec.segments.find(x => x.at > t);
-    if (s) return playSegment(s, Math.max(0, t - s.at));
-    stop(); sel = null; seg_ = { name: "none" }; head = t; fail = "这个时间以后没有全天录像"; draw();
-  }
-  async function loadDay(day) {
-    if (day !== rec.day) rec = { day, segments: [], events: [], days: rec.days };
-    recBusy = true; recNote = ""; draw();
-    const r = await relayCall(name, "timeline", { day }, 25, s => { recNote = s; });
-    recBusy = false; recLoaded = true;
-    if (rec.day !== day) return;
-    if (r && r.ok === false) recNote = r.text || "拿不到这天的录像";
-    if (r && r.ok !== false) {
-      const got = r.day || day;
-      rec = { day: got, segments: (r.segments || []).map(piece).sort((a, b) => a.at - b.at), events: (r.events || []).map(piece), days: (r.days || []).slice() };
-      if (!rec.days.includes(got)) rec.days.unshift(got);
-      scrollTo = true;
-    }
-    draw();
-  }
-
-  // 24 小时时间轴：每小时 76px
-  const HOUR = 76, px = ms => ms / 3600000 * HOUR;
-  const headEl = h("i", { class: "tl-head" }), scroller = h("div", { class: "tl", tabindex: "0", role: "group", "aria-label": "时间轴，点哪儿就从哪儿放" });
-  let scrollTo = true;
-  const moveHead = () => { const x = px(head - dayStart(rec.day)); headEl.hidden = !head || x < 0 || x > HOUR * 24; headEl.style.left = x + "px"; };
-  const drawTimeline = () => {
-    const zero = dayStart(rec.day).getTime(), bar = (p, cls) => h("i", { class: cls, style: `left:${px(p.at - zero)}px;width:${Math.max(3, px(p.dur))}px` });
-    scroller.replaceChildren(h("div", { class: "tl-in", style: `width:${HOUR * 24}px`, onclick: e => {
-      const b = e.currentTarget.getBoundingClientRect(); playAt(zero + (e.clientX - b.left) / HOUR * 3600000);
-    } }, h("div", { class: "tl-track" }, rec.segments.map(s => bar(s, s.path ? "seg-on" : "seg-wait")), rec.events.map(s => bar(s, "ev-on"))),
-    Array.from({ length: 24 }, (_, i) => h("span", { style: `left:${i * HOUR}px` }, `${p2(i)}:00`)), headEl));
-    moveHead();
-    if (!scrollTo || dayBox.hidden) return;
-    scrollTo = false;
-    const last = rec.segments[rec.segments.length - 1];
-    const ref = head > zero ? head : last ? last.end : rec.day === today ? Date.now() : zero;
-    requestAnimationFrame(() => { scroller.scrollLeft = Math.max(0, px(ref - zero) - scroller.clientWidth * 0.7); });
-  };
-
-  const eventRowOf = e => h("div", { class: "line clip" + (sel === e ? " on" : "") },
-    h("button", { type: "button", class: "clip-go", onclick: () => playEvent(e) },
-      h("span", { class: "thumb" }, e.thumb ? h("img", { src: "data:image/jpeg;base64," + e.thumb, alt: "" }) : icon(e.sound ? "audio-lines" : "film"),
-        h("b", {}, clock(Math.max(1000, e.dur)).replace(/^0/, ""))),
-      h("span", { class: "grow titled" }, h("span", {}, h("b", { class: "num" }, fmt.hms(e.at)), " ", e.uploaded && icon("cloud", "inline"),
-        h("small", {}, e.labels || (e.sound ? "有声音" : `有动静 ${e.motions} 次`)))),
-      m.opening === e.name ? spin() : sel === e && playing && icon("volume-2", "accent")),
-    iconBtn("trash-2", "删掉这段", async () => {
-      if (await confirmBox("删掉这段录像？", cam ? "会挪进小橘云盘的回收站，30 天内能找回来。" : "那台设备上的这段录像会被删掉。", "删除")) m.del(e);
-    }, "round faint"));
-
-  // 时间轴放在不重画的盒子里（重画会把横向滚动的位置丢掉）
-  const dayBox = h("div", { class: "day", hidden: true },
-    sc.region(["pb"], () => rec.days.map(x => btn(fmt.dayTitle(dayStart(x)), () => {
-      if (x !== rec.day) { stop(); seg_ = null; head = 0; }
-      loadDay(x);
-    }, "chip" + (x === rec.day ? " on" : ""))), "chips"),
-    scroller,
-    sc.region(["pb"], () => h("p", { class: "note" }, recBusy && !rec.segments.length ? [spin(), " 问家里电脑要这天的录像…"]
-      : recNote || (!rec.segments.length && !rec.events.length ? "这天没有录像。"
-        : `这天全天录了 ${fmt.mins(Math.floor(rec.segments.reduce((a, s) => a + s.dur, 0) / 60000))} · 有动静 ${rec.events.length} 次`))),
-    h("p", { class: "legend" }, h("i", { class: "seg-on" }), "全天录像", h("i", { class: "ev-on" }), "有动静", h("i", { class: "head-on" }), "正在放"),
-    h("p", { class: "foot" }, "点时间轴上哪儿就从哪儿放，一段放完自动接下一段。正在录的那 10 分钟要录完、传上云盘才能看；想看现在的画面用实时画面。"));
-
-  const body = [
-    h("div", { class: "stage pb" }, video, sc.region(["pb", "mon"], () => {
-      if (playing) return note && h("span", { class: "pill mid low" }, note);
-      if (seg_) return h("div", { class: "stage-note" }, fail ? h("p", {}, fail) : [spin(), h("p", {}, `取 ${fmt.hms(new Date(head))} 的录像…`)]);
-      if (!sel) return h("div", { class: "stage-note" }, icon("film"), h("p", {}, "选一段录像"));
-      return [sel.thumb && h("img", { class: "snap", src: "data:image/jpeg;base64," + sel.thumb, alt: "" }),
-        h("div", { class: "stage-note" }, fail ? h("p", {}, fail) : [spin(), h("p", {}, m.note || "取录像…")])];
-    }, "stage-over")),
-    cam && sc.region(["pbtab"], () => h("div", { class: "row" }, seg([["events", "有动静"], ["day", "全天"]], tab, v => {
-      tab = v; dayBox.hidden = v !== "day"; if (v === "day") { scrollTo = true; drawTimeline(); }
-      bus.emit("pbtab"); if (v === "day" && !recLoaded && !recBusy) loadDay(today);
-    }, { wide: true, name: "看哪种" }))),
-    dayBox,
-    sc.region(["mon", "pb", "pbtab"], () => {
-      if (tab === "day") return [];
-      if (!m.events.length) return h("div", { class: "empty" }, m.inflight ? [spin(), h("p", {}, "问对方要列表…")] : [icon("film"), h("p", {}, m.note
-        || (cam ? "家里电脑还没录到有动静的片段。想看任意时间点，切到「全天」；右上角齿轮是录像设置。" : "打开移动侦测，有动静就会录，录好的都在这里。"))]);
-      return [byDay(m.events, e => e.at).map(([t, list]) => section(t, list.map(eventRowOf))),
-        m.note && !m.opening && h("p", { class: "note" }, m.note),
-        m.more && btn(m.inflight ? "取…" : "更早的…", () => m.loadEvents(true), "block", { disabled: m.inflight > 0 })];
-    }),
-  ];
-  // 时间轴只在数据变了的时候重画（播放时每秒动的只有红线）
-  let drawn = null;
-  sc.on(["pb"], () => { if (drawn !== rec) { drawn = rec; drawTimeline(); } else moveHead(); });
-  drawTimeline(); drawn = rec;
-  sc.leave(stop);
-  m.loadEvents();
-  return { title: "回放 · " + devices.title(name), parent: href("d", name), body: h("div", { class: "narrow" }, body),
-    actions: [iconBtn("refresh-cw", "刷新", () => tab === "day" ? loadDay(rec.day) : m.loadEvents()), cam && iconBtn("settings", "录像设置", () => recSettings(d))] };
-}
-
-/** 录像设置（家里电脑的桥接录的） */
+/** 录像设置（家里电脑录的） */
 function recSettings(d) {
   const n = d.name, bell = cams.bell(n);
   let s = { continuous: true, motion: true, sens: 50, pre: 5, post: 15, night: true }, st = {}, loaded = false, note = "", reply = "";
@@ -555,7 +401,7 @@ function recSettings(d) {
       const num = k => Number(st[k]) || 0, flag = (t, k, sub) => toggle(t, s[k], v => save({ [k]: v }), { sub });
       return [
         note && h("p", { class: "note c-red" }, note),
-        section("录像", [flag("全天录像", "continuous"), flag("有动静就录", "motion")], bell
+        section("录像", [flag("全天录像", "continuous"), flag("有动静的另外存一段", "motion")], bell
           ? "全天录像：门铃会一直醒着，只在插电时录，拔了电自动停；每 10 分钟一段，先存家里电脑再传小橘云盘。没开全天录像时，门铃被人体感应叫醒就录一段 20 秒。"
           : "全天录像每 10 分钟一段，一天大约 5 GB；有动静的另外存一段，动之前几秒也在里面。都存在小橘云盘（Telegram 频道），永久保留，不占家里电脑的硬盘。"),
         reply && h("p", { class: "note" }, reply),
@@ -565,7 +411,7 @@ function recSettings(d) {
         "灵敏度越高，越小的动静也算。画面左上角的时间水印不算；开关灯、夜视切换那一下也不算。"),
         !bell && section("夜视", flag("晚上自动开夜视", "night", st.ir_note),
           "太阳下山 15 分钟后开，日出 15 分钟后关；白天屋里太暗（拉着窗帘）也会开。你手动开关过夜视，就到下次天亮或天黑之前不自动管。"),
-        section("现在", [line("录像", st.recording ? "正在录" : "没在录"),
+        section("现在怎么样", [line("录像", st.recording ? "正在录" : "没在录"),
           typeof st.allday_on === "boolean" && line("全天录像", st.allday_on ? "正在录" : "没在录"),
           st.why_not && h("p", { class: "note pad" }, "没在录：" + st.why_not),
           line("今天全天录了", fmt.mins(num("today_minutes"))), line("今天有动静", num("today_events") + " 段"),
@@ -592,39 +438,6 @@ function recSettings(d) {
   });
 }
 
-// ───────────────────────── 门口记录（门铃） ─────────────────────────
-
-function doorPage(sc, name) {
-  const d = devices.get(name);
-  if (!d) return null;
-  const m = new Monitor(name);
-  const tap = async e => {
-    if (m.opening) return;
-    if (!e.video && !e.sound) return e.thumb ? thumbSheet(e) : toast("这条没有截图");
-    const got = await m.open(e);
-    if (got && !sc.dead) playSheet(m, e, got); else if (got && got.blob) URL.revokeObjectURL(got.url);
-  };
-  const thumbSheet = e => {
-    const b = new Blob([b64.dec(e.thumb)], { type: "image/jpeg" }), u = URL.createObjectURL(b);
-    sheet(`${fmt.day(e.at)} ${fmt.hms(e.at)}`, s => { s.leave(() => URL.revokeObjectURL(u)); return [h("div", { class: "files" }, media("image", u)), h("p", { class: "note" }, e.labels || "门口有动静"), saveRow(u, `${name}-${e.name}.jpg`, b)]; });
-  };
-  const body = sc.region(["mon"], () => {
-    if (!m.events.length) return h("div", { class: "empty" }, m.inflight ? [spin(), h("p", {}, "正在问家里电脑…")] : [icon("door-open"), h("p", {}, m.note || "还没有记录")]);
-    return [m.note && h("p", { class: "note" }, m.note),
-      byDay(m.events, e => e.at).map(([t, list]) => section(t, list.map(e => h("div", { class: "line clip" },
-        h("button", { type: "button", class: "clip-go", onclick: () => tap(e) },
-          h("span", { class: "thumb" }, e.thumb ? h("img", { src: "data:image/jpeg;base64," + e.thumb, alt: "" }) : icon("image"), e.video && h("em", {}, icon("play"))),
-          h("span", { class: "grow titled" }, h("span", {}, h("b", { class: "num" }, fmt.hms(e.at)), h("small", {}, e.labels || "门口有动静"),
-            e.video && !e.uploaded && h("small", {}, "录像还在家里电脑上，没传完云盘"))),
-          m.opening === e.name && spin()),
-        iconBtn("trash-2", "删掉这条", async () => { if (await confirmBox("删掉这条记录？", "截图和录像会一起删掉。", "删除")) m.del(e); }, "round faint"))))),
-      m.more && btn("更早的…", () => m.loadEvents(true), "block", { disabled: m.inflight > 0 }),
-      h("p", { class: "foot" }, "门铃感应到有人、有人按门铃时，家里电脑截一张图、录一段 20 秒的视频记在这里。录像先存在家里电脑，传好云盘后从云盘放。")];
-  });
-  m.loadEvents();
-  return { title: "门口记录", parent: href("d", name), body: h("div", { class: "narrow" }, body), actions: [iconBtn("refresh-cw", "刷新", () => m.loadEvents())] };
-}
-
 // ───────────────────────── 门铃的侦测区域 ─────────────────────────
 
 function zonesPage(sc, name) {
@@ -642,15 +455,15 @@ function zonesPage(sc, name) {
   })();
   const foot = sc.region(["cam"], () => {
     const busy = c.busy.has("zones"), n = ed.rects.length;
-    return [h("p", { class: "note" }, n ? "只侦测框里的地方。再拖一下可以加框（最多 3 个），点框角上的 × 删掉。" : "现在是整个画面都侦测。在画面上拖一下画一个框，最多 3 个。"),
-      h("div", { class: "row between" }, btn("清空（整个画面都侦测）", () => { ed.rects.length = 0; ed.draw(); foot.redraw(); }, "danger", { disabled: !n || busy }),
+    return [h("p", { class: "note" }, n ? "只看框里的地方。再拖一下可以加框（最多 3 个），点框角上的 × 删掉。" : "现在看整个画面。只想看一块地方，就在画面上拖一个框，最多 3 个。"),
+      h("div", { class: "row between" }, btn("看整个画面", () => { ed.rects.length = 0; ed.draw(); foot.redraw(); }, "danger", { disabled: !n || busy }),
         btn(busy ? "保存中…" : "保存", async () => {
           const zones = ed.rects.map(r => ({ x1: pct(r.x), y1: pct(r.y), x2: pct(r.x + r.w), y2: pct(r.y + r.h) }));
           const r = await cams.set(name, { zones }, "zones", { zones });
           if (r && r.ok === true && !sc.dead) { toast(firstLine(r.text) || "保存好了"); back(); }
         }, "primary", { disabled: busy }))];
   });
-  return { title: "侦测区域", parent: href("d", name), body: h("div", { class: "narrow" }, ed.el, foot) };
+  return { title: "看哪些地方", parent: href("d", name, "set"), body: h("div", { class: "narrow" }, ed.el, foot), tabs: false, mid: true };
 }
 
 // ───────────────────────── 移动侦测、声音监听（安卓） ─────────────────────────
@@ -658,7 +471,7 @@ function zonesPage(sc, name) {
 function monitorPage(sc, name) {
   const d = devices.get(name);
   if (!d) return null;
-  const m = new Monitor(name), s = () => m.s;
+  const m = Monitor.of(name), s = () => m.s;
   let dirty = false;
   const set = (k, v) => { m.s[k] = v; dirty = true; bus.emit("mon"); };
   const save = async x => { const r = await m.save(x); if (r && r.ok !== false) { dirty = false; bus.emit("mon"); } };
@@ -667,15 +480,15 @@ function monitorPage(sc, name) {
   const settings = sc.region(["mon"], () => {
     const v = s();
     return [
-      section("", [
-        toggle("移动侦测", v.on, on => save({ on }), { ic: "footprints", disabled: !m.loaded, busy: m.inflight > 0 && m.listed }),
+      section("有动静", [
+        toggle("有动静就录", v.on, on => save({ on }), { disabled: !m.loaded, busy: m.inflight > 0 && m.listed }),
         m.lines.length > 0 && h("div", { class: "note pad" }, m.lines.map(t => h("div", {}, t))),
         m.note && h("p", { class: "note pad accent pre" }, m.note)],
-      "检测在那台安卓手机上跑：有动静就录（包括动静前几秒），先存在那台手机上，再慢慢备份到云盘，同时发 Telegram 提醒。还会认出动的是什么（人、猫、狗、车…），写在提醒和列表里。那台手机要一直插着电。"),
-      section("设置", [
+      "那台手机自己看着：有动静就录（前几秒也在里面），先存在手机上，再慢慢传到云盘，同时发 Telegram 提醒。还会认出是人、猫、狗还是车。那台手机要一直插着电。"),
+      section("怎么录", [
         slider("灵敏度", Math.round(v.sensitivity), x => set("sensitivity", x), { min: 1, step: 1 }),
         h("button", { type: "button", class: "line tap", onclick: () => regionSheet(m, () => save()) }, titled(v.regions.length ? `只看 ${v.regions.length} 个区域` : "只看画面的一部分", v.regions.length ? "" : "现在看整个画面"), icon("chevron-right", "faint")),
-        toggle("省电侦测", v.eco, x => set("eco", x), { sub: v.eco ? "没动静时相机每秒只看 4 帧、不录像，有动静才开始录（动静前只留几张画面，最多 3 秒）。安卓 0.14 以上。"
+        toggle("省电", v.eco, x => set("eco", x), { sub: v.eco ? "没动静时相机每秒只看 4 帧、不录像，有动静才开始录（动静前只留几张画面，最多 3 秒）。安卓 0.14 以上。"
           : `编码器一直开着，能录到动静前 ${v.pre} 秒，但费电得多，要一直插着电。` }),
         v.eco && m.hasEngine && h("div", { class: "line col" }, seg([["kotlin", "Kotlin 基准"], ["native", "C++ 省电"], ["ab", "两个对比"]], v.engine, x => set("engine", x), { wide: true, name: "侦测引擎" }),
           h("small", { class: "muted" }, { native: "C++ 超低功耗版：没动静时每秒只看 2 帧，有变化升到 4 帧、连续 3 帧才算，误报少。安卓 0.29 以上。",
@@ -690,8 +503,8 @@ function monitorPage(sc, name) {
         h("div", { class: "line" }, h("span", { class: "grow" }, "镜头"), seg([["back", "后置"], ["front", "前置"]], v.lens, x => set("lens", x), { name: "镜头" })),
         h("div", { class: "line" }, h("span", { class: "grow" }, "清晰度"), seg([[480, "标准"], [640, "高清"], [960, "超清"]], v.width, x => set("width", x), { name: "清晰度" })),
         saveBtn(dirty ? "保存设置（改了还没保存）" : "保存设置")]),
-      section("声音监听", [
-        toggle("声音监听", v.sound, sound => save({ sound }), { ic: "audio-lines", disabled: !m.loaded || !m.hasSound,
+      section("有声音", [
+        toggle("有声音就录", v.sound, sound => save({ sound }), { disabled: !m.loaded || !m.hasSound,
           sub: m.loaded && !m.hasSound ? "那台手机的小橘遥控要更新到安卓 0.41 以上才有。" : "" }),
         m.soundLine && h("p", { class: "note pad" }, m.soundLine),
         m.hasSound && [
@@ -699,30 +512,14 @@ function monitorPage(sc, name) {
           stepper(`有声音前留 ${v.soundPre} 秒`, v.soundPre, 0, 10, 1, x => set("soundPre", x)),
           stepper(`安静 ${v.soundPost} 秒后停`, v.soundPost, 5, 120, 5, x => set("soundPost", x)),
           toggle("Telegram 提醒", v.soundNotify, x => set("soundNotify", x), { sub: `录到一段就发一句话（不带录音），两次至少隔 ${v.cooldown} 分钟。` }),
-          saveBtn("保存声音监听设置")]],
-      "平时只听不录，只算音量；有声音才录一段（只录声音，不开相机），录好的在「录好的」里。冰箱、风扇这种一直响的声音，响一会儿就不算了。麦克风一直开着比较费电，那台手机要一直插着电。"),
+          saveBtn("保存")]],
+      "平时只听不录，只算音量；有声音才录一段（只录声音，不开相机），录好的在「动态」里也能看到。冰箱、风扇这种一直响的声音，响一会儿就不算了。麦克风一直开着比较费电，那台手机要一直插着电。"),
     ];
-  }, "col-a");
+  });
 
-  const list = sc.region(["mon"], () => [
-    !m.events.length ? section("录好的", h("p", { class: "note pad" }, m.listed ? "还没有" : m.inflight ? "问对方要列表…" : m.note || "拿不到列表"))
-      : byDay(m.events, e => e.at).map(([t, evs], i) => section((i ? "" : "录好的 · ") + t, evs.map(e => h("div", { class: "line clip" },
-        h("button", { type: "button", class: "clip-go", onclick: async () => {
-          if (m.opening) return;
-          const got = await m.open(e);
-          if (got && !sc.dead) playSheet(m, e, got); else if (got && got.blob) URL.revokeObjectURL(got.url);
-        } },
-        h("span", { class: "thumb" }, e.thumb ? h("img", { src: "data:image/jpeg;base64," + e.thumb, alt: "" }) : icon(e.sound ? "audio-lines" : "image")),
-        h("span", { class: "grow titled" }, h("span", {}, h("b", { class: "num" }, fmt.hms(e.at)), " ", e.uploaded && icon("cloud", "inline"), e.labels && h("small", { class: "accent" }, e.labels),
-          h("small", {}, e.sound ? `声音 · ${Math.round(e.dur / 1000)} 秒` : e.video ? `${Math.round(e.dur / 1000)} 秒 · 动了 ${e.motions} 次` : "只有截图"))),
-        m.opening === e.name && spin()),
-        iconBtn("trash-2", "删掉这段", async () => { if (await confirmBox("删掉这段？", "那台设备上的这一段会被删掉。", "删除")) m.del(e); }, "round faint"))))),
-    m.opening && m.note && h("p", { class: "note accent" }, m.note),
-    m.more && btn("更早的…", () => m.loadEvents(true), "block", { disabled: m.inflight > 0 }),
-  ], "col-b");
-  m.refresh(); m.loadEvents();
-  return { title: "移动侦测", parent: href("d", name), body: h("div", { class: "cols" }, settings, list),
-    actions: [iconBtn("refresh-cw", "刷新", () => { m.refresh(); m.loadEvents(); })] };
+  m.refresh();
+  return { title: "有人来", parent: href("d", name, "set"), body: h("div", { class: "narrow" }, settings), tabs: false, mid: true,
+    actions: [iconBtn("refresh-cw", "刷新", () => m.refresh())] };
 }
 
 /** 安卓侦测只看哪几块：先让对方拍一张，在图上拖方框（最多 4 块） */

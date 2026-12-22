@@ -458,9 +458,9 @@ const events = {
 
 // ───────────────────────── 发指令、等回执 ─────────────────────────
 
-const LABELS = { photo: "拍照", audio: "录音", location: "定位", torch: "手电筒", ring: "响铃", info: "设备信息",
-  bench: "模型测速", vibrate: "震动", gimbal: "云台", update: "更新", video: "实时画面", cancel: "取消", talk: "对讲",
-  cam_get: "读监控设置", cam_set: "监控设置" };
+const LABELS = { photo: "拍照", audio: "录音", location: "在哪里", torch: "开关灯", ring: "响铃", info: "它怎么样",
+  bench: "测认人速度", vibrate: "震动", gimbal: "转镜头", update: "更新", video: "实时画面", cancel: "取消", talk: "按住说话",
+  cam_get: "看设置", cam_set: "改设置" };
 const label = a => LABELS[a] || a;
 
 const isOK = r => !!r && r.ok !== false;
@@ -511,7 +511,7 @@ const control = {
         const r = await Backup.wait(backup, id, sent, sent + (wait + Backup.extraWait) * 1000, got, alive);
         if (!alive()) return undefined;
         if (r) { await this.present(action, dev, r, Date.now() - sent, "，走的备用通道"); return r; }
-        this.fail(dev, action, "备用通道等不到回执。手机可能没开待命、没联网，或者还没升级到 0.31。");
+        this.fail(dev, action, "备用通道也没等到回话。那台手机可能没开着小橘遥控、没联网，或者还没升级到 0.31。");
         devices.set(dev, { miss: Date.now() });
         return undefined;
       }
@@ -532,10 +532,10 @@ const control = {
         }
         if (!alive()) return undefined;
         const r = msgs.find(x => x.pending !== true);
-        if (r) { await this.present(action, dev, r, Date.now() - sent, viaRelay ? "" : "，走的文件信箱"); return r; }
+        if (r) { await this.present(action, dev, r, Date.now() - sent, viaRelay ? "" : "，走的慢路"); return r; }
         if (msgs.length && !p.received) { got(); deadline = Math.max(deadline, Date.now() + Math.max(wait, 120) * 1000); }
       }
-      this.fail(dev, action, "等不到回执。确认对方开着待命、口令和设备名一致。");
+      this.fail(dev, action, "对方没回话。看看它开着没有、连着网没有，口令对不对。");
       devices.set(dev, { miss: Date.now() });
       return undefined;
     } finally {
@@ -623,7 +623,7 @@ class Gimbal {
   }
   async send(cmd, wait) {
     const r = await control.send("gimbal", this.dev.name, cmd, wait);
-    if (!r) this.note = "没收到回执，看下面「最近」里的记录。";
+    if (!r) this.note = "对方没回话，等一下再点";
     else if (!gimbal.superseded("gimbal", r)) this.note = r.text || "";
     return r;
   }
@@ -647,7 +647,11 @@ const gimbal = {
 
 const cams = {
   all: {},
-  of(name) { return this.all[name] ||= { state: {}, busy: new Set(), loaded: false, note: "", reply: "" }; },
+  /** 有哪些功能记在浏览器里：下次一打开按钮就在，不用等家里电脑回话 */
+  of(name) {
+    const f = this.all[name] ? null : readJSON("yk.feat." + name, null);
+    return this.all[name] ||= { state: f ? { features: f } : {}, busy: new Set(), loaded: false, note: "", reply: "" };
+  },
   has(name, a) { const f = this.of(name).state.features; return f ? f.includes(a) : a !== "quality"; },
   /** 门铃：只有门铃有「高清 / 标清」。这次还没读到就按上次记下的 */
   bell(name) { const f = this.of(name).state.features; return f ? f.includes("quality") : readJSON("yk.bell." + name, false); },
@@ -656,8 +660,12 @@ const cams = {
     const r = await control.send("cam_get", name, {}, 25);
     if (!r || !r.state) return;
     c.state = r.state; c.loaded = true;
-    if (Array.isArray(r.state.features)) writeJSON("yk.bell." + name, r.state.features.includes("quality"));
-    if (typeof r.state.night === "boolean") devices.set(name, { torch: r.state.night });
+    const f = r.state.features, st = {};
+    if (Array.isArray(f)) { writeJSON("yk.bell." + name, f.includes("quality")); writeJSON("yk.feat." + name, f); }
+    if (typeof r.state.night === "boolean") st.torch = r.state.night;
+    if (typeof r.state.battery === "number") st.battery = r.state.battery;
+    if (typeof r.state.charging === "boolean") st.charging = r.state.charging;
+    if (Object.keys(st).length) devices.set(name, st);
     bus.emit("cam");
   },
   /** 亮度的字段名：桥接报的是哪个，改的时候就发哪个 */
@@ -693,7 +701,7 @@ async function relayCall(dev, action, extra = {}, wait = 30, note = () => {}) {
     try { await Backup.send(info, cmd); } catch { note("发送失败：云盘和备用通道都连不上"); return null; }
     note("云盘连不上，走的备用通道");
     const r = await Backup.wait(info, id, sent, sent + (wait + Backup.extraWait) * 1000);
-    if (!r) note("备用通道等不到回执：确认对方开着待命、是安卓 0.31 以上");
+    if (!r) note("对方没回话。看看它开着没有，要安卓 0.31 以上");
     return r;
   }
   const deadline = Date.now() + wait * 1000;
@@ -702,7 +710,7 @@ async function relayCall(dev, action, extra = {}, wait = 30, note = () => {}) {
     try { const r = (await cloud.relayWait(RemoteBox.receipt(dev, id), left)).find(x => x.pending !== true); if (r) return r; } catch { /* */ }
     await sleep(300);
   }
-  note("等不到回执：确认对方开着待命");
+  note("对方没回话，看看它开着没有");
   return null;
 }
 
@@ -711,8 +719,10 @@ const eventOf = o => ({ name: o.name || "", at: new Date(Number(o.at) || 0), dur
 
 /** 一台设备的录像列表和移动侦测设置。变了就 emit("mon") */
 class Monitor {
+  /** 首页、动态、设备页看的是同一份列表 */
+  static of(dev) { return Monitor.all[dev] ||= new Monitor(dev); }
   constructor(dev) {
-    this.dev = dev; this.note = ""; this.inflight = 0; this.loaded = false; this.listed = false;
+    this.dev = dev; this.note = ""; this.inflight = 0; this.loaded = false; this.listed = false; this.at = 0; this.asking = null; this.failed = false;
     this.events = []; this.more = false; this.opening = "";
     this.hasEngine = false; this.hasSound = false; this.objects = ""; this.lines = []; this.soundLine = "";
     this.s = { on: false, sensitivity: 50, regions: [], pre: 5, post: 15, notify: true, people: false, cooldown: 5, audio: true,
@@ -766,19 +776,51 @@ class Monitor {
     this.say(note);
   }
 
+  /** 先把上次看到的几条摆出来，不用等 */
+  async recall() {
+    if (this.recalled) return;
+    this.recalled = true;
+    const b = await blobs.get("feed:" + this.dev);
+    if (!b || this.events.length) return;
+    try { this.events = JSON.parse(await b.text()).map(eventOf); bus.emit("mon"); } catch { /* 存坏了就不要 */ }
+  }
+  /** 太久没问了才问一次最新的 */
+  fresh(maxAge = 45000) {
+    this.recall();
+    if (this.asking || Date.now() - this.at < maxAge) return this.asking;
+    return this.loadEvents();
+  }
   loadEvents(more = false) {
-    return this.busy(async () => {
-      const extra = { limit: 30 };
-      if (more && this.events.length) extra.before = this.events[this.events.length - 1].name;
+    if (!more && this.asking) return this.asking;
+    const run = this.busy(async () => {
+      const extra = { limit: 30 }, last = this.events[this.events.length - 1];
+      if (more && last) extra.before = last.name;
       const r = await this.call("events", extra);
-      if (!r) return;
-      if (!Array.isArray(r.events)) return this.say(r.text || "对方没给列表");
-      const got = r.events.map(eventOf);
-      this.events = more ? this.events.concat(got) : got;
-      this.more = r.more ?? got.length >= 30;
+      this.at = Date.now();
+      if (!r || !Array.isArray(r.events)) { this.failed = true; if (r) this.say(r.text || "对方没给列表"); return false; }
+      this.failed = false;
+      this.take_(r.events.map(eventOf), more, r.more ?? r.events.length >= 30);
       this.listed = true;
       this.say("");
+      if (!more) this.keep();
+      return true;
     });
+    if (more) return run;
+    return this.asking = run.finally(() => { this.asking = null; });
+  }
+  /** 新的一页并进来：同一段还是原来那个对象；这页管到的时间里对方没有的就是删掉了 */
+  take_(got, more, hasMore) {
+    const old = new Map(this.events.map(e => [e.name, e]));
+    got = got.map(e => old.has(e.name) ? Object.assign(old.get(e.name), e) : e);
+    const names = new Set(got.map(e => e.name)), end = got.length ? got[got.length - 1].at : null;
+    const rest = more ? this.events.filter(e => !names.has(e.name)) : hasMore && end ? this.events.filter(e => e.at < end && !names.has(e.name)) : [];
+    if (more || !rest.length) this.more = hasMore;
+    this.events = got.concat(rest).sort((a, b) => b.at - a.at);
+  }
+  keep() { blobs.put("feed:" + this.dev, new Blob([JSON.stringify(this.events.slice(0, 12).map(e => ({ ...e, at: +e.at })))], { type: "application/json" })); }
+  /** 一页页往前翻，翻到这个时间为止 */
+  async back(to, pages = 6) {
+    while (pages-- > 0 && this.more && this.events.length && this.events[this.events.length - 1].at > to) if (!await this.loadEvents(true)) return;
   }
   /** 重新拉最新一页，找同一段（看它传上云盘没有），顺便更新列表里的这一条 */
   async latest(e) {
@@ -789,8 +831,9 @@ class Monitor {
   async del(e) {
     const r = await this.call("event_delete", { name: e.name });
     if (!r) return;
-    if (r.ok === true) this.events = this.events.filter(x => x !== e);
-    this.say(r.text || "");
+    if (r.ok === true) { this.events = this.events.filter(x => x.name !== e.name); this.keep(); }
+    this.say(r.ok === true ? "" : r.text || "没删掉");
+    return r;
   }
 
   /** 取一段，返回 {url, blob?}。备份过的视频有中转就直接用中转地址（边下边放），别的整段下 */
@@ -846,7 +889,7 @@ class Monitor {
         } catch (err) { this.say("云盘下载失败：" + why(err)); }
         return null;
       }
-      this.say(`对方回执里没有${what}`);
+      this.say(`对方没给${what}`);
       return null;
     });
   }
@@ -861,6 +904,23 @@ class Monitor {
     });
   }
 }
+
+Monitor.all = {};
+
+/** 会记下有人来、有动静的：监控、门铃（家里电脑记）、安卓（手机自己记） */
+const recorders = () => devices.list.filter(d => d.kind === "camera" || d.kind === "android");
+const isDoor = d => d.kind === "camera" && (cams.bell(d.name) || /门铃|前门/.test(d.name + d.alias));
+const isPerson = e => !e.sound && /人/.test(e.labels);
+/** 这一段是什么事：「有人来过」「有人按门铃」「看见猫」「有动静」 */
+function what(e, d) {
+  if (e.sound) return "有声音";
+  if (/按门铃/.test(e.labels)) return "有人按门铃";
+  if (isPerson(e)) return d && isDoor(d) ? "有人来过" : "有人";
+  return e.labels && !/动静|感应/.test(e.labels) ? "看见" + e.labels : "有动静";
+}
+const howLong = ms => { const s = Math.round(ms / 1000); return s < 1 ? "" : s < 60 ? `${s} 秒` : `${Math.floor(s / 60)} 分${s % 60 ? ` ${s % 60} 秒` : ""}`; };
+/** 首页放大看的那台：自己选过的，不然门铃、监控、能看画面的，按这个顺序找 */
+const starDevice = () => devices.get(pref.get("star", "")) || devices.list.find(isDoor) || devices.list.find(d => d.kind === "camera") || devices.list.find(d => d.kind !== "computer") || null;
 
 function mimeOf(name) {
   const ext = name.toLowerCase().split(".").pop();
