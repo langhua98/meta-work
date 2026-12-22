@@ -178,7 +178,7 @@ function controls(d) {
 function cameraImage(d) {
   const n = d.name, c = cams.of(n);
   const s = (t, k) => slider(t, c.state[k] ?? 50, v => cams.set(n, { [k]: v }, k, { [k]: v }), { busy: c.busy.has(k) });
-  return section("画面", [s("亮度", "brightness"), s("对比度", "contrast")],
+  return section("画面", [s("亮度", cams.brightKey(n)), s("对比度", "contrast")],
     c.loaded ? "松手就发给监控。默认都是 50。" : "正在读监控现在的设置…（读不到就先显示 50）");
 }
 
@@ -426,6 +426,12 @@ function playbackPage(sc, name) {
   }
   async function playSegment(s, offset) {
     stop(); sel = null; seg_ = s; fail = ""; note = ""; head = s.at + offset; draw();
+    if (!s.path) {   // 手里的列表是之前拉的，可能已经传好了：重新问一次
+      await loadDay(rec.day);
+      if (sc.dead || seg_ !== s) return;
+      const now = rec.segments.find(x => x.name === s.name);
+      if (now) s = seg_ = now;
+    }
     if (!s.path) { fail = s.live ? "这一段还在录，录完（最多 10 分钟）传上云盘就能看" : "这一段还在往云盘传，等一会儿再点"; return draw(); }
     let url = null;
     try { url = await cloud.streamURL(s.path); } catch { /* 下面说 */ }

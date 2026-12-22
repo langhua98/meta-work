@@ -379,7 +379,8 @@ const devices = {
         if (names.has("设备.json")) {
           try {
             const o = JSON.parse(await (await cloud.read(`${ROOT}/${f.name}/设备.json`)).text());
-            if (KINDS[o.kind]) d.kind = o.kind;
+            if (o.kind === "doorbell") d.kind = "camera";   // 门铃按监控算，有哪些按钮看 cam_get 的 features
+            else if (KINDS[o.kind]) d.kind = o.kind;
             if (o.title && o.title !== f.name) d.alias = String(o.title);
           } catch { /* 读不了就按名字猜 */ }
         } else if (!names.has("备用通道.json")) return;
@@ -659,6 +660,8 @@ const cams = {
     if (typeof r.state.night === "boolean") devices.set(name, { torch: r.state.night });
     bus.emit("cam");
   },
+  /** 亮度的字段名：桥接报的是哪个，改的时候就发哪个 */
+  brightKey(name) { const s = this.of(name).state; return s.brightness === undefined && s.bright !== undefined ? "bright" : "brightness"; },
   /** 发一项设置：回 ok 才改本地的值。key 用来在界面上转圈 */
   async set(name, args, key, apply = {}) {
     const c = this.of(name);
@@ -702,6 +705,9 @@ async function relayCall(dev, action, extra = {}, wait = 30, note = () => {}) {
   note("等不到回执：确认对方开着待命");
   return null;
 }
+
+const eventOf = o => ({ name: o.name || "", at: new Date(Number(o.at) || 0), dur: o.dur || 0, motions: o.motions ?? 1,
+  video: !!o.video, uploaded: o.uploaded || "", size: o.size || 0, labels: o.labels || "", sound: !!o.sound, thumb: o.thumb || "" });
 
 /** 一台设备的录像列表和移动侦测设置。变了就 emit("mon") */
 class Monitor {
@@ -767,13 +773,18 @@ class Monitor {
       const r = await this.call("events", extra);
       if (!r) return;
       if (!Array.isArray(r.events)) return this.say(r.text || "对方没给列表");
-      const got = r.events.map(o => ({ name: o.name || "", at: new Date(Number(o.at) || 0), dur: o.dur || 0, motions: o.motions ?? 1,
-        video: !!o.video, uploaded: o.uploaded || "", size: o.size || 0, labels: o.labels || "", sound: !!o.sound, thumb: o.thumb || "" }));
+      const got = r.events.map(eventOf);
       this.events = more ? this.events.concat(got) : got;
       this.more = r.more ?? got.length >= 30;
       this.listed = true;
       this.say("");
     });
+  }
+  /** 重新拉最新一页，找同一段（看它传上云盘没有），顺便更新列表里的这一条 */
+  async latest(e) {
+    const r = await this.call("events", { limit: 30 });
+    const o = r && Array.isArray(r.events) && r.events.find(x => x.name === e.name);
+    return o ? Object.assign(e, eventOf(o)) : null;
   }
   async del(e) {
     const r = await this.call("event_delete", { name: e.name });
@@ -811,7 +822,15 @@ class Monitor {
       } else this.say(e.size > (5 << 20) ? `${what}比较大，对方先传到云盘再给你，要等一会儿…` : `取${what}…`);
       const r = await this.call("event_get", { name: e.name }, 180);
       if (!r) return null;
-      if (r.ok === false) { this.say(r.text || "取不到"); return null; }
+      if (r.ok === false) {
+        const why = r.text || "取不到", d = devices.get(this.dev);
+        // 列表是之前拉的，这段可能刚传好：再问一次列表，有云盘路径了就从云盘放
+        if (!e.uploaded && await this.latest(e)) {
+          if (e.uploaded) return this.open(e);
+          if (d && d.kind === "camera") { this.say("这段还没传上云盘，过一两分钟再点" + (why.includes("能用的") ? "" : "\n" + why)); return null; }
+        }
+        this.say(why); return null;
+      }
       for (const f of r.files || []) {
         if (f && typeof f === "object" && f.data) return local(b64.dec(f.data), f.name || (e.sound ? "a.wav" : "a.mp4"));
         if (typeof f !== "string") continue;
