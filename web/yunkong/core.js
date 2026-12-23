@@ -568,7 +568,7 @@ const control = {
     const img = files.find(f => f.blob.type.startsWith("image/"));
     devices.heard(dev, action, text);
     if (img) devices.snapshot(dev, img.blob);
-    if (action === "cam_get" && r.ok !== false) return;   // 打开设备页自动读设置，成功了不记，免得刷屏
+    if (action === "cam_get" && (r.ok !== false || lacks(r))) return;   // 打开设备页自动读设置，不记，免得刷屏；没成功的才记
     events.add({ target: dev, action, text, outcome: r.ok === false ? "failed" : "ok", files });
     if (r.ok === false) toast(`${label(action)}：${(r.text || "没成功").split("\n")[0]}`);
   },
@@ -643,16 +643,21 @@ const gimbal = {
   superseded: (action, r) => action === "gimbal" && r.ok === false && String(r.text || "").includes("有新的指令"),
   /** 监控能不能转：没问过才问桥接一次，结果记住 */
   can: name => readJSON("yk.gimbalCan." + name, null),
+  /** 能转的以后不再问；不能转的每次打开网页再问一次，家里电脑后来接上了，按钮自己会出来 */
+  asked: new Set(),
   async probe(name) {
-    if (this.can(name) !== null) return;
+    if (this.can(name) || this.asked.has(name)) return;
     const r = await relayCall(name, "gimbal", { action: "status" }, 20);
     if (!r) return;
     const ok = r.ok === true;
-    if (ok || String(r.text || "").includes("不支持")) { writeJSON("yk.gimbalCan." + name, ok); bus.emit("cam"); }
+    if (ok || lacks(r)) { this.asked.add(name); writeJSON("yk.gimbalCan." + name, ok); bus.emit("cam"); }
   },
 };
 
 // ───────────────────────── 监控 / 门铃的设置 ─────────────────────────
+
+/** 对方说没有这个功能（「不支持」，或者列出它「能用的」那些）。只是没成功、没回话的不算 */
+const lacks = r => !!r && r.ok === false && /不支持|能用的/.test(r.text || "");
 
 const cams = {
   all: {},
@@ -666,14 +671,14 @@ const cams = {
   bell(name) { const f = this.of(name).state.features; return f ? f.includes("quality") : readJSON("yk.bell." + name, false); },
   async load(name) {
     const c = this.of(name);
-    const r = await control.send("cam_get", name, {}, 25);
-    if (!r || !r.state) return;
-    c.state = r.state; c.loaded = true;
-    const f = r.state.features, st = {};
+    const r = await control.send("cam_get", name, {}, 25), now = r && (r.state || lacks(r) && { features: [] });   // 连设置都读不了的：只有画面
+    if (!now) return;
+    c.state = now; c.loaded = true;
+    const f = now.features, st = {};
     if (Array.isArray(f)) { writeJSON("yk.bell." + name, f.includes("quality")); writeJSON("yk.feat." + name, f); }
-    if (typeof r.state.night === "boolean") st.torch = r.state.night;
-    if (typeof r.state.battery === "number") st.battery = r.state.battery;
-    if (typeof r.state.charging === "boolean") st.charging = r.state.charging;
+    if (typeof now.night === "boolean") st.torch = now.night;
+    if (typeof now.battery === "number") st.battery = now.battery;
+    if (typeof now.charging === "boolean") st.charging = now.charging;
     if (Object.keys(st).length) devices.set(name, st);
     bus.emit("cam");
   },
@@ -745,6 +750,9 @@ class Monitor {
       sound: false, soundSens: 50, soundPre: 3, soundPost: 10, soundNotify: false };
   }
   say(s) { this.note = s; bus.emit("mon"); }
+  /** 这台说过它不记录像（只有实时画面的摄像头）。以后它能记了，打开设备页一问就改回来 */
+  get none() { return readJSON("yk.norecord." + this.dev, false); }
+  set none(v) { if (this.none !== v) writeJSON("yk.norecord." + this.dev, v); }
   call(action, extra, wait) { return relayCall(this.dev, action, extra, wait, s => this.say(s)); }
   async busy(fn) { this.inflight++; bus.emit("mon"); try { return await fn(); } finally { this.inflight--; bus.emit("mon"); } }
 
@@ -812,8 +820,9 @@ class Monitor {
       if (more && last) extra.before = last.name;
       const r = await this.call("events", extra);
       this.at = Date.now();
+      if (lacks(r)) { this.none = true; this.failed = false; this.events = []; this.more = false; this.say(""); return true; }   // 只有画面，不记录像：不算没问到
       if (!r || !Array.isArray(r.events)) { this.failed = true; if (r) this.say(r.text || "对方没给列表"); return false; }
-      this.failed = false;
+      this.failed = this.none = false;
       this.take_(r.events.map(eventOf), more, r.more ?? r.events.length >= 30);
       this.listed = true;
       this.say("");
@@ -926,8 +935,10 @@ class Monitor {
 
 Monitor.all = {};
 
-/** 会记下有人来、有动静的：监控、门铃（家里电脑记）、安卓（手机自己记） */
-const recorders = () => devices.list.filter(d => d.kind === "camera" || d.kind === "android");
+/** 会记下有人来、有动静的：监控、门铃（家里电脑记）、安卓（手机自己记）。只有实时画面的摄像头不算 */
+const keeps = d => d.kind === "camera" || d.kind === "android";
+const hasRecords = d => keeps(d) && !Monitor.of(d.name).none;
+const recorders = () => devices.list.filter(hasRecords);
 const isDoor = d => d.kind === "camera" && (cams.bell(d.name) || /门铃|前门/.test(d.name + d.alias));
 const isBell = e => /按门铃/.test(e.labels);
 const isPerson = e => !e.sound && (isBell(e) || (e.person ?? /人/.test(e.labels)));

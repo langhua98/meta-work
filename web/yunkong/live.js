@@ -162,8 +162,16 @@ class Player {
   mount(host) { if (this.canvas.parentNode !== host) host.prepend(this.canvas); }
   expectBlip(ms = 10000) { this.blipUntil = Date.now() + ms; }   // 刚改了门铃设置：断两三秒是正常的
 
+  /** 这台只有画面、不送声音的（要了 10 秒一个声音包都没有）：不摆喇叭，画面也不等声音。以后有声音了，一收到就改回来 */
+  get silent() { return readJSON("yk.silent." + this.name, false); }
+  setSilent(v) {
+    writeJSON("yk.silent." + this.name, v);
+    if (v) { if (this.withAudio) this.disableAudio(); } else if (this.wanted && !this.withAudio) this.enableAudio();
+    this.changed();
+  }
+
   /** o: {fps,width,quality,sound,requestAudio,lens,compat,flip,stamp,mailbox}。
-      sound 本机播不播声音；requestAudio 向对方要不要声音（要了先不播，之后 setSound 不用重新连） */
+      sound 本机播不播声音；requestAudio 监控一直向对方要声音（先不播，之后 setSound 不用重新连） */
   async start(o) {
     if (this.running) return;
     if (!cfg.token) return this.say("先在设置里填云盘令牌");
@@ -171,11 +179,12 @@ class Player {
     const wantAudio = !!(o.sound || o.requestAudio);
     Object.assign(this, { running: true, hasFrame: false, frames: 0, fps: 0, kbps: 0, codec: "", route: "", tip: "", needKey: false,
       jpegBusy: 0, serverH264: false, relayOK: false, pubGone: false, liveCmd: null, audioRequested: wantAudio, withAudio: false,
+      wanted: !!o.sound, learn: !!o.requestAudio, heard: false, firstAt: 0,
       startedAt: Date.now(), lastVideoAt: Date.now(), lastDataAt: Date.now(),
       win: { t: performance.now(), n: 0 }, bytes: { t: performance.now(), n: 0 } });
     this.resetTimeline(200);
     this.h264 = this.newDecoder(g);
-    if (o.sound) this.enableAudio();
+    if (o.sound && !this.silent) this.enableAudio();
     this.say("正在连…");
     this.room = `遥控/${dev}/视频/` + [...crypto.getRandomValues(new Uint8Array(8))].map(b => b.toString(16).padStart(2, "0")).join("");
     const cmd = { id: newId(), do: "video", lens: o.lens, fps: o.fps, width: o.width, quality: o.quality, av: true, audio: wantAudio,
@@ -263,6 +272,7 @@ class Player {
       this.count(d.length);
       const kind = d[0];
       if (kind === 2) {
+        if (this.learn && !this.heard) { this.heard = true; if (this.silent) this.setSilent(false); }
         if (!this.withAudio || !this.audio || d.length <= 10) return;
         const ts = bigTs(d, 2);
         this.audioSeen = true;
@@ -274,6 +284,8 @@ class Player {
       if (kind !== 1 && kind !== 3 && kind !== 4) return;
       ws.send("ok"); // 每收到一帧马上回，服务端才接着发
       this.lastVideoAt = Date.now();
+      this.firstAt ||= Date.now();
+      if (this.learn && !this.heard && Date.now() - this.firstAt > 10000 && !this.silent) this.setSilent(true);
       const head = kind === 4 ? 11 : kind === 3 ? 10 : 2;
       if (d.length <= head) return;
       let at = null;
@@ -456,6 +468,8 @@ class Player {
   /** 直播中开关声音，不重新连。开播时没向对方要声音的做不到，返回 false */
   setSound(on) {
     if (!this.running || !this.audioRequested) return false;
+    this.wanted = on;
+    on = on && !this.silent;
     if (on !== this.withAudio) { if (on) this.enableAudio(); else this.disableAudio(); this.changed(); }
     return true;
   }
@@ -540,7 +554,7 @@ const hub = {
     const p = this.players[n], d = devices.get(n);
     if (!this.watched(n) || !d) return this.stop(n);
     if (this.isFull(n) || !p.running) return;
-    if (p.withAudio) this.setSound(n, false);
+    if (p.wanted) this.setSound(n, false);
     else if (d.kind !== "camera") p.adjust(TILE);
   },
   /** 监控只换本机播不播；别的设备（要开关麦克风、换清晰度）重新连一次 */
@@ -554,7 +568,7 @@ const hub = {
     const d = devices.get(n);
     if (this.paused || !d) return;
     const cam = d.kind === "camera", full = this.isFull(n);
-    this.player(n).start({ ...(full ? livePrefs.get() : TILE), sound, requestAudio: cam || sound, mailbox: full,
+    this.player(n).start({ ...(full ? livePrefs.get() : TILE), sound, requestAudio: cam, mailbox: full,
       lens: cam ? "back" : pref.get("lens", "back"), compat: pref.get("compat", false), flip: pref.get("flip", false), stamp: pref.get("stamp", true) });
   },
   async stop(n) {
