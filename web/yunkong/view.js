@@ -433,6 +433,7 @@ function stick(g, cls = "") {
     el.dataset.to = p ? [p.x < 0 && "left", p.x > 0 && "right", p.y > 0 && "up", p.y < 0 && "down"].filter(Boolean).join(" ") : "";
     el.classList.toggle("on", !!p);
   };
+  if (g.link) g.link.warm(() => el.isConnected);
   const push = (x, y) => { g.push(x, y, () => el.isConnected); show(x, y); };
   const stop = () => { id = null; held.clear(); g.release(); show(0, 0); };
   let id = null, from = null;

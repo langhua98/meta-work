@@ -605,68 +605,156 @@ const kindOf = type => ["image", "audio", "video"].find(k => type.startsWith(k +
 
 // ───────────────────────── 云台 ─────────────────────────
 
-/** 摇杆推到哪儿、该发什么。桥接每条只会「转几度就停」，所以推着的时候一小步一小步接着发，推得越多发得越密；
-    松手就不再发。只管算，不碰网络，和 App 的 StickPlan 一样。
-    bell：门铃，5° 就是 5°；cam：YIIOT 云台监控，5 = 最小的一下（实际约 12°），所以发得稀一点；
+/** 摇杆推到哪儿、该发什么（桥接还不会「一直转」的时候用）。桥接每条只会「转几度就停」，正在转时又来的只留最新一条，
+    所以要让下一条总在这一条转完之前到，中间才不停顿；早了没关系，多的会被顶掉。转一下要多久每台不一样，
+    看回执学：有被顶掉的就发慢一点，没有就快一点（pace，毫秒，每台记着）。松手就不再发。
+    只管算，不碰网络，和 App 的 StickPlan 一样。
+    bell：门铃，5° 就是 5°；cam：YIIOT 云台监控，5 = 最小的一下（实际约 12°）；
     om：大疆，那台 iPhone 一条做完才做下一条，只能一段一段转，两个方向能一起 */
 class StickPlan {
-  constructor(style) { this.style = style; this.reset(); }
-  reset() { this.x = this.y = this.k = 0; this.owe = [0, 0]; this.from = 0; this.at = 0; this.last = -1e9; this.sent = 0; }
+  constructor(style, pace = {}) { this.style = style; this.pace = pace; this.reset(); }
+  reset() { this.x = this.y = this.k = 0; this.owe = [0, 0]; this.due = 0; this.sent = 0; this.last = null; }
   /** 手推到 (x, y)：右、上为正，推到底是 1。偏一点点的当成没偏，免得左右转的时候上下乱动 */
   aim(x, y, now) {
-    const m = Math.hypot(x, y);
+    const m = Math.hypot(x, y), was = this.x || this.y;
     if (m < StickPlan.dead) x = y = 0;
     else if (Math.abs(x) < Math.abs(y) * 0.38) x = 0;
     else if (Math.abs(y) < Math.abs(x) * 0.38) y = 0;
     const turned = Math.sign(x) !== Math.sign(this.x) || Math.sign(y) !== Math.sign(this.y);
-    if (turned && (x || y)) {   // 刚推、换了方向：先还欠一步，马上就发
-      const a = this.size(m), flat = Math.abs(x) >= Math.abs(y);
-      this.owe = [flat ? a : 0, flat ? 0 : a];
-      if (!this.x && !this.y) this.from = now;
-      this.at = now;
-    }
+    if (turned) { this.owe = [0, 0]; this.due = was ? now : now + 60; }   // 换方向马上发；刚推的一瞬间方向还没推准，等一下下
     this.x = x; this.y = y; this.k = x || y ? Math.min(1, (m - StickPlan.dead) / (1 - StickPlan.dead)) : 0;
     return turned;
   }
-  size(m) { return this.style === "bell" && m >= 0.7 ? 10 : 5; }
-  get speed() { return this.style === "bell" ? 7 + 13 * this.k : this.style === "cam" ? 4 + 6 * this.k : 8 + 22 * this.k; }   // 度/秒
+  /** 往哪边、多快：-1～1，长连接上发的就是它 */
+  get vector() { const m = Math.hypot(this.x, this.y), v = m && (0.1 + 0.9 * this.k) / m; return { x: this.x * v, y: this.y * v }; }
+  /** 一下转多少：门铃推得多用 10 度的，转起来快一倍 */
+  get size() { return this.style === "bell" && this.k >= 0.6 ? 10 : 5; }
+  /** 从推多少开始连着转；再轻就一下一下，方便对准 */
+  get flow() { return this.style === "bell" ? 0.25 : 0.5; }
+  beat(size) { return this.pace[size] || (size === 10 ? 420 : 350); }
+  get gap() { const b = this.beat(this.size); return this.k >= this.flow ? b : Math.max(b, 900 - (900 - b) * this.k / this.flow); }
   /** 现在该发的一条；还不到时候、路上的太多，是 null */
   next(now, flying) {
-    const { x, y } = this, sum = Math.abs(x) + Math.abs(y);
-    if (!sum) return null;
-    const go = Math.max(0, now - this.at) / 1000 * this.speed; this.at = now;
-    const a = this.size(0.2 + 0.8 * this.k), top = a * 1.5;
-    this.owe = [Math.min(top, this.owe[0] + go * Math.abs(x) / sum), Math.min(top, this.owe[1] + go * Math.abs(y) / sum)];
-    if (now - this.from < 80 || now - this.last < 300) return null;   // 刚推的一瞬间方向还没推准
-    return this.step(now, flying, a);
-  }
-  step(now, flying, a) {
-    const { x, y } = this;
+    if (!this.x && !this.y || now < this.due) return null;
     if (this.style === "om") {
       if (flying) return null;
-      const m = Math.hypot(x, y), v = this.speed;
-      this.last = now; this.sent++;
-      return { action: "move", yaw: Math.round(v * x / m), pitch: Math.round(v * y / m), ms: 800 };
+      const m = Math.hypot(this.x, this.y), v = 8 + 22 * this.k;
+      this.sent++;
+      return { action: "move", yaw: Math.round(v * this.x / m), pitch: Math.round(v * this.y / m), ms: 800 };
     }
+    if (flying >= 6) return null;
+    const { x, y, size } = this, sum = Math.abs(x) + Math.abs(y);
+    this.owe = [this.owe[0] + Math.abs(x) / sum, this.owe[1] + Math.abs(y) / sum];   // 斜着推：两个方向按推的多少轮流
     const i = this.owe[0] >= this.owe[1] ? 0 : 1;
-    if (flying >= 4 || this.owe[i] < a) return null;
-    this.owe[i] -= a; this.last = now; this.sent++;
-    return i ? { action: "turn", pitch: Math.sign(y) * a } : { action: "turn", yaw: Math.sign(x) * a };
+    this.owe[i]--; this.sent++;
+    this.due = Math.max(this.due, now - 60) + this.gap;
+    return this.last = i ? { action: "turn", pitch: Math.sign(y) * size } : { action: "turn", yaw: Math.sign(x) * size };
   }
-  /** 松手：轻轻拨一下的还没来得及发，补一小步；云台监控连着转的再说一声停（门铃没有「停」，自己会停） */
+  /** 收到回执：done 是转了，false 是被新的顶掉了；rtt 是一来一回多久。顺便学这台转一下要多久 */
+  answered(cmd, done, rtt) {
+    const a = Math.abs(cmd.yaw || cmd.pitch || 0), p = this.pace;
+    if (cmd.action !== "turn" || a < 5) return;
+    p.rtt = Math.min(rtt, (p.rtt || rtt) + 30);
+    const slow = !done || rtt > p.rtt + 1200;   // 越等越久：对方在排队，也慢一点
+    if (slow) p["met" + a] = true;
+    p[a] = Math.min(1200, Math.max(150, this.beat(a) * (slow ? 1.1 : p["met" + a] ? 0.985 : 0.93)));
+  }
+  /** 松手：轻轻拨一下的还没来得及发，补一小步；连着转的踩一脚刹车，不然排着的那条还会转完。
+      云台监控有「停」；门铃没有，发个 1 度的，把排着的那条顶掉 */
   release(now, flying) {
     let r = null;
-    if (!this.sent && (this.x || this.y)) r = this.step(now, flying, this.size(0));
-    else if (this.style === "cam" && this.sent > 1) r = { action: "stop" };
+    if (!this.sent && (this.x || this.y)) { this.due = 0; this.k = 0; r = this.next(now, flying); }
+    else if (this.sent > 1 && this.style === "cam") r = { action: "stop" };
+    else if (this.sent > 1 && this.style === "bell") r = this.last && ("yaw" in this.last ? { action: "turn", yaw: Math.sign(this.last.yaw) } : { action: "turn", pitch: Math.sign(this.last.pitch) });
     this.reset();
     return r;
   }
 }
 StickPlan.dead = 0.2;
 
+/** 摇杆的长连接（桥接报了 "drive" 才用，格式见 docs/电脑交接.md 的任务 17）：像对讲那样开一个房间，叫桥接进来听，
+    推着的时候每 50 毫秒说一次现在推到哪，桥接带着电机一直转，中间不等来回。摇杆一摆出来就先连好；没连上照样能用 StickPlan 转 */
+class DriveLink {
+  constructor(name) { this.name = name; this.users = new Map(); this.ws = null; this.ready = false; this.again = 0; this.watch = 0; this.brakes = []; this.lost = this.readyAt = this.nos = 0; }
+  get wanted() { return this.users.size > 0 && !document.hidden && !this.refused && !!cfg.token && (cams.of(this.name).state.features || []).includes("drive"); }
+  /** alive 说摇杆还在不在页面上：都不在了就断开 */
+  warm(alive) {
+    this.users.set(alive, Date.now());
+    this.watch ||= setInterval(() => this.check(), 1000);
+    this.check();
+  }
+  check() {
+    const now = Date.now();
+    for (const [f, born] of this.users) if (!f() && now - born > 3000) this.users.delete(f);
+    if (!this.wanted) {
+      this.close();
+      if (!this.users.size) { clearInterval(this.watch); this.watch = 0; }
+    } else if (!this.ws) { if (now >= this.again) this.open(); }
+    else if (!this.ready) { if (now - this.at > 25000) this.drop(30000); }
+    else if (now - this.at > 10000) this.say(0, 0);   // 没推也隔一会儿说一声，桥接知道人还在
+  }
+  open() {
+    const room = "stick-" + [...crypto.getRandomValues(new Uint8Array(8))].map(b => b.toString(16).padStart(2, "0")).join("");
+    const u = new URL(cfg.base.replace(/^http/, "ws") + "/api/agent/v1/stream");
+    u.searchParams.set("room", room); u.searchParams.set("role", "pub");
+    let ws;
+    try { ws = new WebSocket(u, ["xiaoju", cfg.token]); } catch { this.again = Date.now() + 30000; return; }
+    this.ws = ws; this.at = Date.now();
+    ws.onclose = ws.onerror = () => { if (this.ws === ws) this.drop(5000); };
+    ws.onmessage = ev => {   // {"subs":N}：桥接进来了 / 走了
+      let n; try { n = JSON.parse(ev.data).subs; } catch { return; }
+      if (this.ws !== ws || typeof n !== "number") return;
+      if (this.ready && !n) {   // 进来又走了：越连不住隔越久再连
+        this.lost = Date.now() - this.readyAt > 60000 ? 1 : this.lost + 1;
+        this.drop(Math.min(60, 3 * 2 ** (this.lost - 1)) * 1000);
+      } else if (n > 0 && !this.ready) { this.ready = true; this.readyAt = Date.now(); this.nos = 0; }
+    };
+    ws.onopen = async () => {
+      const r = await relayCall(this.name, "gimbal", { action: "drive", room }, 15);
+      if (this.ws !== ws || r && r.ok !== false || !r && this.ready) return;
+      if (lacks(r)) this.refused = true;   // 桥接说没有：这次打开网页不再问
+      this.drop(Math.min(30, 3 * 2 ** this.nos++) * 1000);   // 这会儿不行（门铃还没醒）：过几秒再问，越问越慢
+    };
+  }
+  /** 开始推了还没连上：不等了，马上再试一次 */
+  hurry() { if (!this.ws && this.again > Date.now()) { this.again = 0; this.check(); } }
+  /** 断开，过 wait 毫秒再连 */
+  drop(wait) { this.close(); this.again = Date.now() + wait; }
+  close() {
+    const ws = this.ws;
+    this.ws = null; this.ready = false; this.calm();
+    if (ws) { ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null; ws.close(); }
+  }
+  /** 说一次推到哪。网络堵住的时候不往里堆：堆着的到了也是旧的 */
+  say(x, y) {
+    const now = Date.now();
+    if (this.ws.bufferedAmount < 60) { this.ws.send(stickPacket(x, y, now)); this.at = now; }
+    else if (now - this.at > 1500) this.drop(1000);
+  }
+  push(v) { this.calm(); this.say(v.x, v.y); }
+  /** 停。多说几遍：云盘那边两条挨得太近（33 毫秒）会丢掉后一条。
+      after：轻轻一拨的，先照刚才的方向 v 再说几遍，过这么久才停，至少转一小步 */
+  stop(after = 0, v = { x: 0, y: 0 }) {
+    after = Math.max(0, after); this.calm();
+    const at = (t, x, y) => this.brakes.push(setTimeout(() => { if (this.ready) this.say(x, y); }, t));
+    for (let t = 45; t < after; t += 45) at(t, v.x, v.y);
+    for (const t of [0, 60, 150, 300, 500, 800]) at(after + t, 0, 0);
+  }
+  calm() { this.brakes.forEach(clearTimeout); this.brakes = []; }
+}
+/** [9][1][x][y][毫秒时间戳 8 字节大端]。x 右为正、y 上为正，-100～100 */
+function stickPacket(x, y, ms) {
+  const v = new DataView(new ArrayBuffer(12));
+  v.setUint8(0, 9); v.setUint8(1, 1); v.setInt8(2, Math.round(x * 100)); v.setInt8(3, Math.round(y * 100)); v.setBigUint64(4, BigInt(ms));
+  return v.buffer;
+}
+
 /** 转镜头的摇杆：推着就转，松手就停。一秒要发好几条，不记进「最近做过的」 */
 class Gimbal {
-  constructor(dev) { this.dev = dev; this.flying = 0; this.doing = 0; this.note = ""; this.timer = 0; this.stuck = false; this.plan = null; }
+  constructor(dev) {
+    this.dev = dev; this.flying = 0; this.doing = 0; this.note = ""; this.timer = 0; this.stuck = false; this.plan = null; this.linked = false; this.since = 0;
+    this.pace = readJSON("yk.pace." + dev.name, null) || {}; this.link = dev.kind === "camera" ? new DriveLink(dev.name) : null;
+  }
   static of(dev) { return Gimbal.all[dev.name] ||= new Gimbal(dev); }
   get pushing() { return this.timer > 0; }
   get busy() { return this.pushing || this.flying > 0 || this.doing > 0; }
@@ -677,7 +765,8 @@ class Gimbal {
   push(x, y, alive = () => true) {
     if (this.doing) return;
     if (!this.pushing) {
-      this.plan = new StickPlan(this.style); this.stuck = false; this.note = "";
+      this.plan = new StickPlan(this.style, this.pace); this.stuck = false; this.note = ""; this.linked = false;
+      if (this.link) this.link.hurry();
       this.timer = setInterval(() => { if (document.hidden || !alive()) this.release(); else this.tick(); }, 50);
       this.changed();
     }
@@ -685,6 +774,13 @@ class Gimbal {
     this.tick();
   }
   tick() {
+    if (this.link && this.link.ready) {
+      const v = this.plan.vector;
+      if (!this.linked && !v.x && !v.y) return;   // 刚按下还没推：先不说，免得挤掉真推的那条
+      if (!this.linked) { this.linked = true; this.since = Date.now(); }
+      this.link.push(v);
+      return;
+    }
     if (this.stuck) return;
     const cmd = this.plan.next(Date.now(), this.flying);
     if (cmd) this.fire(cmd);
@@ -692,22 +788,26 @@ class Gimbal {
   release() {
     if (!this.pushing) return;
     clearInterval(this.timer); this.timer = 0;
-    const cmd = !this.stuck && this.plan.release(Date.now(), this.flying);
-    if (cmd) this.fire(cmd);
+    if (this.linked && (this.link.ready || !this.plan.sent)) this.link.stop(150 - (Date.now() - this.since), this.plan.vector);
+    else {
+      const cmd = !this.stuck && this.plan.release(Date.now(), this.flying);
+      if (cmd) this.fire(cmd);
+      if (this.pace.rtt) writeJSON("yk.pace." + this.dev.name, { 5: this.pace[5], 10: this.pace[10] });
+    }
     this.changed();
   }
   /** 转一小步（给读屏的人用的四个键） */
   nudge(x, y) { this.push(x * 0.3, y * 0.3); this.release(); }
   async fire(cmd) {
-    const n = this.dev.name, plan = this.plan;
+    const n = this.dev.name, plan = this.plan, at = Date.now(), brake = cmd.action === "stop" || Math.abs(cmd.yaw || cmd.pitch) === 1;
     let miss = "";
     this.flying++;
     const r = await relayCall(n, "gimbal", cmd, 10, t => { miss = t; });
     this.flying--;
     if (r) devices.set(n, { seen: Date.now() });
-    if (r && gimbal.superseded("gimbal", r)) { /* 桥接只做最新的一下 */ }
-    else if (r && r.ok !== false) this.note = r.text || "";
-    else if (cmd.action !== "stop" && plan === this.plan && !this.stuck) {   // 转不了：说一次，松手再推之前不再发
+    const old = !!r && gimbal.superseded("gimbal", r);   // 桥接只做最新的一下
+    if (old || r && r.ok !== false) { plan.answered(cmd, !old, Date.now() - at); if (!old) this.note = r.text || ""; }
+    else if (!brake && plan === this.plan && !this.stuck) {   // 转不了：说一次，松手再推之前不再发
       this.stuck = true; this.note = "";
       toast("转镜头：" + firstLine(r ? r.text || "没成功" : miss || "对方没回话"));
     }
