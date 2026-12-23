@@ -34,7 +34,7 @@ const press = {
   },
 };
 document.addEventListener("pointerdown", () => { press.down = true; }, true);
-for (const t of ["pointerup", "pointercancel", "blur"]) window.addEventListener(t, () => press.up(), true);
+for (const t of ["pointerup", "pointercancel", "blur"]) window.addEventListener(t, e => { if (t !== "blur" || e.target === window) press.up(); }, true);   // blur 只管整个窗口的，按下去时别的框失去焦点不算
 
 /** 一页 / 一个弹窗 / 一块的生命周期：离开时把订阅、计时器、直播都收掉 */
 class Scope {
@@ -50,7 +50,7 @@ class Scope {
     const draw = () => {
       if (this.dead) return;
       if (press.down && sub) { press.later.add(draw); return; }
-      const old = sub, all = () => $$("button,input,select,a", el);
+      const old = sub, all = () => $$("button,input,select,a,[tabindex='0']", el);
       const at = el.contains(document.activeElement) ? all().indexOf(document.activeElement) : -1;
       sub = new Scope();
       el.replaceChildren(...clean(fn(sub)));

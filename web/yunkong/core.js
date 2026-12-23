@@ -41,7 +41,7 @@ const relayMissing = e => e instanceof ApiError && [404, 405, 501].includes(e.st
 /** 连不上云盘（家里电脑关机、Tailscale 掉线）：fetch 直接抛 TypeError，或者网关 5xx */
 const cloudDown = e => !(e instanceof ApiError) || e.status >= 500;
 
-async function api(method, path, { query, body, json = true, timeout = 60000, as = "json" } = {}) {
+async function api(method, path, { query, body, json = true, timeout = 60000, as = "json", signal, progress } = {}) {
   const u = new URL(cfg.base + "/api/agent/v1" + path);
   for (const [k, v] of Object.entries(query || {})) u.searchParams.set(k, v);
   const headers = { Authorization: "Bearer " + cfg.token };
@@ -52,6 +52,7 @@ async function api(method, path, { query, body, json = true, timeout = 60000, as
   }
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeout);
+  if (signal) { if (signal.aborted) ctl.abort(); signal.addEventListener("abort", () => ctl.abort(), { once: true }); }
   let res;
   try {
     res = await fetch(u, { method, headers, body: data, signal: ctl.signal, cache: "no-store" });
@@ -60,6 +61,15 @@ async function api(method, path, { query, body, json = true, timeout = 60000, as
     let msg = "";
     try { const j = await res.json(); msg = j.message || j.error || ""; } catch { /* 不是 JSON */ }
     throw new ApiError(res.status, `云盘 ${res.status}${msg ? "：" + msg : ""}`);
+  }
+  if (as === "blob" && progress && res.body) {   // 边下边报：下了多少、一共多少（不知道是 0）
+    const all = Number(res.headers.get("content-length")) || 0, r = res.body.getReader(), parts = [];
+    for (let n = 0; ;) {
+      const { done, value } = await r.read();
+      if (done) { if (all && n < all) throw new TypeError("没下完"); break; }
+      parts.push(value); n += value.length; progress(n, all);
+    }
+    return new Blob(parts, { type: res.headers.get("content-type") || "" });
   }
   if (as === "blob") return res.blob();
   if (as === "text") return res.text();
@@ -81,10 +91,10 @@ const cloud = {
     try { return (await api("GET", "/items", { query: { path, limit: String(limit) } })).children || []; }
     catch (e) { if (e instanceof ApiError && e.status === 404) return []; throw e; }
   },
-  async read(path) {
+  async read(path, { signal, progress } = {}) {
     const it = await this.item(path);
     if (!it || it.is_folder || it.type === "folder") return null;
-    return api("GET", `/items/${it.id}/content`, { as: "blob", timeout: 600000 });
+    return api("GET", `/items/${it.id}/content`, { as: "blob", timeout: 600000, signal, progress });
   },
   /** 视频走 Hugging Face 中转的地址（边下边放）；没配中转时 null */
   async streamURL(path) {
@@ -595,46 +605,127 @@ const kindOf = type => ["image", "audio", "video"].find(k => type.startsWith(k +
 
 // ───────────────────────── 云台 ─────────────────────────
 
-const GIMBAL_STEPS = { small: ["小", 5, 5], medium: ["中", 10, 10], large: ["大", 30, 15] };   // [名字, 左右, 上下] 度
-
-/** 点一下转一小步，不点就停（和 App 一样）。对方是一条一条排队做的，上一下没转完就不接着发，
-    只留最后点的那一下，转完马上补上；等太久的就不要了。 */
-class Gimbal {
-  constructor(dev) { this.dev = dev; this.moving = false; this.doing = 0; this.next = null; this.note = ""; }
-  static of(dev) { return Gimbal.all[dev.name] ||= new Gimbal(dev); }
-  get busy() { return this.moving || this.doing > 0; }
-  changed() { bus.emit("gimbal"); }
-
-  /** 门铃按度数转（turn）；大疆用「按速度转一会儿」（move，20°/s），turn 要等姿态对准好几秒 */
-  command(x, y) {
-    const [, yaw, pitch] = GIMBAL_STEPS[pref.get("gimbalStep", "small")];
-    if (this.dev.kind === "camera") return x ? { action: "turn", yaw: x * yaw } : { action: "turn", pitch: y * pitch };
-    return { action: "move", yaw: x * 20, pitch: y * 20, ms: (x ? yaw : pitch) / 20 * 1000 };
+/** 摇杆推到哪儿、该发什么。桥接每条只会「转几度就停」，所以推着的时候一小步一小步接着发，推得越多发得越密；
+    松手就不再发。只管算，不碰网络，和 App 的 StickPlan 一样。
+    bell：门铃，5° 就是 5°；cam：YIIOT 云台监控，5 = 最小的一下（实际约 12°），所以发得稀一点；
+    om：大疆，那台 iPhone 一条做完才做下一条，只能一段一段转，两个方向能一起 */
+class StickPlan {
+  constructor(style) { this.style = style; this.reset(); }
+  reset() { this.x = this.y = this.k = 0; this.owe = [0, 0]; this.from = 0; this.at = 0; this.last = -1e9; this.sent = 0; }
+  /** 手推到 (x, y)：右、上为正，推到底是 1。偏一点点的当成没偏，免得左右转的时候上下乱动 */
+  aim(x, y, now) {
+    const m = Math.hypot(x, y);
+    if (m < StickPlan.dead) x = y = 0;
+    else if (Math.abs(x) < Math.abs(y) * 0.38) x = 0;
+    else if (Math.abs(y) < Math.abs(x) * 0.38) y = 0;
+    const turned = Math.sign(x) !== Math.sign(this.x) || Math.sign(y) !== Math.sign(this.y);
+    if (turned && (x || y)) {   // 刚推、换了方向：先还欠一步，马上就发
+      const a = this.size(m), flat = Math.abs(x) >= Math.abs(y);
+      this.owe = [flat ? a : 0, flat ? 0 : a];
+      if (!this.x && !this.y) this.from = now;
+      this.at = now;
+    }
+    this.x = x; this.y = y; this.k = x || y ? Math.min(1, (m - StickPlan.dead) / (1 - StickPlan.dead)) : 0;
+    return turned;
   }
-  async tap(x, y) {
-    if (this.doing) return;
-    if (this.moving) { this.next = { x, y, at: Date.now() }; return; }
-    this.moving = true; this.changed();
-    try {
-      let now = { x, y };
-      while (now) {
-        this.next = null;
-        const r = await this.send(this.command(now.x, now.y), 10);
-        const n = this.next;
-        now = r && n && Date.now() - n.at < 3000 ? n : null;
-      }
-    } finally { this.next = null; this.moving = false; this.changed(); }
+  size(m) { return this.style === "bell" && m >= 0.7 ? 10 : 5; }
+  get speed() { return this.style === "bell" ? 7 + 13 * this.k : this.style === "cam" ? 4 + 6 * this.k : 8 + 22 * this.k; }   // 度/秒
+  /** 现在该发的一条；还不到时候、路上的太多，是 null */
+  next(now, flying) {
+    const { x, y } = this, sum = Math.abs(x) + Math.abs(y);
+    if (!sum) return null;
+    const go = Math.max(0, now - this.at) / 1000 * this.speed; this.at = now;
+    const a = this.size(0.2 + 0.8 * this.k), top = a * 1.5;
+    this.owe = [Math.min(top, this.owe[0] + go * Math.abs(x) / sum), Math.min(top, this.owe[1] + go * Math.abs(y) / sum)];
+    if (now - this.from < 80 || now - this.last < 300) return null;   // 刚推的一瞬间方向还没推准
+    return this.step(now, flying, a);
   }
-  /** 回中、连接、状态、停、自检 */
-  async run(action, wait = 40) {
-    this.next = null; this.doing++; this.changed();
-    try { return await this.send({ action }, wait); } finally { this.doing--; this.changed(); }
+  step(now, flying, a) {
+    const { x, y } = this;
+    if (this.style === "om") {
+      if (flying) return null;
+      const m = Math.hypot(x, y), v = this.speed;
+      this.last = now; this.sent++;
+      return { action: "move", yaw: Math.round(v * x / m), pitch: Math.round(v * y / m), ms: 800 };
+    }
+    const i = this.owe[0] >= this.owe[1] ? 0 : 1;
+    if (flying >= 4 || this.owe[i] < a) return null;
+    this.owe[i] -= a; this.last = now; this.sent++;
+    return i ? { action: "turn", pitch: Math.sign(y) * a } : { action: "turn", yaw: Math.sign(x) * a };
   }
-  async send(cmd, wait) {
-    const r = await control.send("gimbal", this.dev.name, cmd, wait);
-    if (!r) this.note = "对方没回话，等一下再点";
-    else if (!gimbal.superseded("gimbal", r)) this.note = r.text || "";
+  /** 松手：轻轻拨一下的还没来得及发，补一小步；云台监控连着转的再说一声停（门铃没有「停」，自己会停） */
+  release(now, flying) {
+    let r = null;
+    if (!this.sent && (this.x || this.y)) r = this.step(now, flying, this.size(0));
+    else if (this.style === "cam" && this.sent > 1) r = { action: "stop" };
+    this.reset();
     return r;
+  }
+}
+StickPlan.dead = 0.2;
+
+/** 转镜头的摇杆：推着就转，松手就停。一秒要发好几条，不记进「最近做过的」 */
+class Gimbal {
+  constructor(dev) { this.dev = dev; this.flying = 0; this.doing = 0; this.note = ""; this.timer = 0; this.stuck = false; this.plan = null; }
+  static of(dev) { return Gimbal.all[dev.name] ||= new Gimbal(dev); }
+  get pushing() { return this.timer > 0; }
+  get busy() { return this.pushing || this.flying > 0 || this.doing > 0; }
+  changed() { bus.emit("gimbal"); }
+  get style() { return this.dev.kind !== "camera" ? "om" : gimbal.offers(this.dev.name, "center") ? "cam" : "bell"; }
+
+  /** 推到 (x, y)。alive 说摇杆还在不在页面上：不在了当松手，免得一直转 */
+  push(x, y, alive = () => true) {
+    if (this.doing) return;
+    if (!this.pushing) {
+      this.plan = new StickPlan(this.style); this.stuck = false; this.note = "";
+      this.timer = setInterval(() => { if (document.hidden || !alive()) this.release(); else this.tick(); }, 50);
+      this.changed();
+    }
+    if (this.plan.aim(x, y, Date.now())) this.stuck = false;   // 换个方向再试
+    this.tick();
+  }
+  tick() {
+    if (this.stuck) return;
+    const cmd = this.plan.next(Date.now(), this.flying);
+    if (cmd) this.fire(cmd);
+  }
+  release() {
+    if (!this.pushing) return;
+    clearInterval(this.timer); this.timer = 0;
+    const cmd = !this.stuck && this.plan.release(Date.now(), this.flying);
+    if (cmd) this.fire(cmd);
+    this.changed();
+  }
+  /** 转一小步（给读屏的人用的四个键） */
+  nudge(x, y) { this.push(x * 0.3, y * 0.3); this.release(); }
+  async fire(cmd) {
+    const n = this.dev.name, plan = this.plan;
+    let miss = "";
+    this.flying++;
+    const r = await relayCall(n, "gimbal", cmd, 10, t => { miss = t; });
+    this.flying--;
+    if (r) devices.set(n, { seen: Date.now() });
+    if (r && gimbal.superseded("gimbal", r)) { /* 桥接只做最新的一下 */ }
+    else if (r && r.ok !== false) this.note = r.text || "";
+    else if (cmd.action !== "stop" && plan === this.plan && !this.stuck) {   // 转不了：说一次，松手再推之前不再发
+      this.stuck = true; this.note = "";
+      toast("转镜头：" + firstLine(r ? r.text || "没成功" : miss || "对方没回话"));
+    }
+    this.changed();
+  }
+  /** 转到正中间：路远，多等一会儿 */
+  center() { return this.run("center", 30, false); }
+  /** 回中、连接、状态、停、自检。hold：做完之前摇杆先不动 */
+  async run(action, wait = 40, hold = action !== "stop") {
+    if (hold) this.release();
+    this.doing += hold ? 1 : 0; this.flying += hold ? 0 : 1; this.changed();
+    try {
+      const r = await control.send("gimbal", this.dev.name, { action }, wait);
+      if (!r) this.note = "对方没回话，等一下再试";
+      else if (!gimbal.superseded("gimbal", r)) this.note = r.text || "";
+      if (lacks(r)) gimbal.refuse(this.dev.name, action);
+      return r;
+    } finally { this.doing -= hold ? 1 : 0; this.flying -= hold ? 0 : 1; this.changed(); }
   }
 }
 Gimbal.all = {};
@@ -643,6 +734,14 @@ const gimbal = {
   superseded: (action, r) => action === "gimbal" && r.ok === false && String(r.text || "").includes("有新的指令"),
   /** 监控能不能转：没问过才问桥接一次，结果记住 */
   can: name => readJSON("yk.gimbalCan." + name, null),
+  /** 有没有回中（center）、自检（selfcheck）：能转的摄像头都有，只是门铃没有回中。
+      按了对方说没有的收起来，下次打开网页再摆 */
+  refused: new Set(),
+  offers(name, action) {
+    const f = cams.of(name).state.features;
+    return this.can(name) === true && !this.refused.has(name + "/" + action) && (action !== "center" || !!f && !f.includes("settings"));
+  },
+  refuse(name, action) { if (action === "center" || action === "selfcheck") { this.refused.add(name + "/" + action); bus.emit("cam"); } },
   /** 能转的以后不再问；不能转的每次打开网页再问一次，家里电脑后来接上了，按钮自己会出来 */
   asked: new Set(),
   async probe(name) {
@@ -658,6 +757,8 @@ const gimbal = {
 
 /** 对方说没有这个功能（「不支持」，或者列出它「能用的」那些）。只是没成功、没回话的不算 */
 const lacks = r => !!r && r.ok === false && /不支持|能用的/.test(r.text || "");
+/** 回执里带的最新状态（夜视 night、翻转 flip）：按它说的显示，别的手机改过也不会反着来。没带是 undefined */
+const told = (r, k) => [r[k], (r.state || {})[k]].find(v => typeof v === "boolean");
 
 const cams = {
   all: {},
@@ -691,7 +792,7 @@ const cams = {
     c.busy.add(key); bus.emit("cam");
     try {
       const r = await control.send("cam_set", name, args, 30);
-      if (r && r.ok === true) Object.assign(c.state, apply);
+      if (r && r.ok === true) { Object.assign(c.state, apply); const f = told(r, "flip"); if (f !== undefined) c.state.flip = f; }
       if (r && r.text) c.reply = r.text;
       return r;
     } finally { c.busy.delete(key); bus.emit("cam"); }
