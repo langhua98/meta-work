@@ -104,7 +104,7 @@ function devicePage(sc, name, at) {
   const d = devices.get(name);
   if (!d) return null;
   if (!hasVideo(d)) return setPage(sc, name, "#/");
-  if (desk.matches) return deskPage(sc, d, { at });
+  if (desk.matches) return deskPage(sc, d, at);
   const vw = openViewer(sc, d, at), title = devices.title(name);
   const body = h("div", { class: "dv" },
     h("div", { class: "dv-top" }, h("div", { class: "amb" }, snapImage(sc, name, "amb-img"), h("i", { class: "amb-tint" })),
@@ -119,8 +119,8 @@ function devicePage(sc, name, at) {
 
 // ───────────────────────── 电脑版：左边画面，右边谁来过 ─────────────────────────
 
-/** 首页和设备页共用。home：右边列出每一台的，不然只列这一台的 */
-function deskPage(sc, d, { at, home } = {}) {
+/** 宽窗口的设备页：画面和按钮在左边，下面能换到别的几台，右边是这一台谁来过 */
+function deskPage(sc, d, at) {
   const n = d.name, vw = openViewer(sc, d, at), g = Gimbal.of(d), title = devices.title(n);
   const pic = stage(vw), bottom = acts(sc, vw);
   pic.prepend(h("div", { class: "amb" }, snapImage(sc, n, "amb-img"), h("i", { class: "amb-tint" })));
@@ -134,37 +134,26 @@ function deskPage(sc, d, { at, home } = {}) {
     sc.region(["cam", "vw"], sub => !vw.past && d.kind === "camera" && gimbal.can(n) === true && [dpad(g, "dark"), stepSeg(sub)], "dk-pad"), bottom);
   const others = devices.list.filter(x => x.name !== n);
   const main = h("div", { class: "dk-main" }, pic, vw.records && h("div", { class: "dk-rb" }, ribbon(vw, { hour: 62, bar: 42, at: 0.86 })),
-    h("div", { class: "dk-rooms" }, others.map(x => roomCard(sc, x)), home && h("button", { type: "button", class: "room add", onclick: () => deviceEditor() }, icon("plus"), "添加设备")));
-  const side = home ? deskFeed(sc, vw) : vw.records ? dayList(sc, vw, true) : h("div", {}, sc.region(["pending", "prefs"], () => phoneTools(sc, d)));
-  return { title: home ? "家里" : title, parent: home ? undefined : cameFrom(), body: h("div", { class: "dk" }, main, h("aside", { class: "dk-side", "aria-label": "谁来过" }, side)), bare: true };
+    h("div", { class: "dk-rooms" }, others.map(x => roomCard(sc, x))));
+  const side = vw.records ? dayList(sc, vw, true) : h("div", {}, sc.region(["pending", "prefs"], () => phoneTools(sc, d)));
+  return { title, parent: cameFrom(), body: h("div", { class: "dk" }, main, h("aside", { class: "dk-side", "aria-label": "谁来过" }, side)), bare: true };
 }
-/** 电脑版首页右边：今天、昨天，每一台的都列出来 */
-function deskFeed(sc, vw) {
-  const cards = new Map(), rec = recorders();
-  for (const d of rec) Monitor.of(d.name).fresh(30000);
-  sc.every(60000, () => { if (!document.hidden) for (const d of rec) Monitor.of(d.name).fresh(45000); });
-  const refresh = refreshBtn("round");
-  return sc.region(["mon", "vw", "devices"], () => {
-    const y = new Date(); y.setDate(y.getDate() - 1);
-    const all = rec.flatMap(d => Monitor.of(d.name).events.map(e => ({ d, e }))).sort((a, b) => b.e.at - a.e.at);
-    const card = ({ d, e }) => {
-      const k = `${d.name}|${e.name}|${e.labels}|${e.dur}|${e.thumb.length}`;
-      if (!cards.has(k)) cards.set(k, evCard(e, d, { who: true, cls: "side", run: () => d.name === vw.d.name ? vw.playEvent(e) : go(href("d", d.name, "at", e.name)) }));
-      const el = cards.get(k); el.classList.toggle("on", !!vw.e && vw.d.name === d.name && vw.e.name === e.name);
-      return el;
-    };
-    const day = (t, k, first) => { const l = all.filter(x => fmt.key(x.e.at) === k); return (l.length || first) && [h("div", { class: "day-h" }, h("h2", {}, t), h("span", { class: "muted" }, sum(l.map(x => x.e))), first && refresh),
-      l.length ? h("div", { class: "evs" }, l.slice(0, 12).map(card)) : h("p", { class: "nothing" }, rec.some(d => Monitor.of(d.name).inflight) ? [spin(), " 正在看有没有人来过…"] : "今天还没人来过")]; };
-    return [day("今天", today(), true), day("昨天", fmt.key(y)), h("a", { class: "more all", href: "#/feed" }, "看全部", icon("chevron-right"))];
-  });
-}
-
 /** 一台设备的小画面：滚到看得见才播。正常的什么都不写，不对劲才出黄标签 */
 function roomCard(sc, d) {
   const n = d.name, p = hub.player(n), pic = h("div", { class: "room-pic" }, h("span", { class: "no" }, icon(KINDS[d.kind].icon)), snapImage(sc, n));
   liveTile(sc, d, pic, () => pic);
   sc.on(["live:" + n], () => pic.classList.toggle("on", p.hasFrame)); pic.classList.toggle("on", p.hasFrame);
   return h("a", { class: "room", href: href("d", n) }, pic, h("i", { class: "shade" }), h("b", {}, devices.title(n)), sc.region(["status", "live:" + n], () => warnTag(d), "room-warn"));
+}
+/** 首页的小窗：实时画面加名字，点进去控制。正在播的什么都不写，没在播就写画面是多久以前的 */
+function winCard(sc, d, wide) {
+  const n = d.name, p = hub.player(n), el = roomCard(sc, d);
+  el.classList.add("win"); el.classList.toggle("wide", wide);
+  el.append(sc.region(["status", "prefs", "live:" + n], () => {
+    const at = devices.st(n).snapAt;
+    return p.hasFrame ? null : p.running ? spin() : at ? h("small", {}, fmt.ago(at) + "的画面") : null;
+  }, "win-r"));
+  return el;
 }
 /** 看得见 + 允许自动播，才接上直播；host() 说画布放哪儿 */
 function liveTile(sc, d, watch, host) {
@@ -235,8 +224,8 @@ function setPage(sc, name, parent = href("d", name)) {
         door() && section("声音", [bar("门铃音量", "ring_volume"), bar("门口收音", "mic_gain", { max: 200, unit: "%", fallback: 100 })], "门口收音：听门口的声音时放大还是调小，100% 是原样，马上生效。"),
         gimbal.can(n) === true && section("转镜头", [h("div", { class: "line" }, h("span", { class: "grow" }, "一下转多少"), stepSeg(sc)),
           sc.region(["gimbal"], () => rowGo("检查镜头转动", "", async () => {
-            if (await confirmBox("检查镜头转动？", "门铃会自己上下左右转一圈，大约 1 分钟，这会儿先别按方向键。", "开始", false)) { const r = await g.run("selfcheck", 60); if (isOK(r)) toast(firstLine(r.text) || "转好了"); }
-          }, g.busy))], "检查时门铃会自己上下左右转一圈，大约 1 分钟，这会儿先别按方向键。")];
+            if (await confirmBox("检查镜头转动？", "门铃会自己上下左右转一圈，大约 20 秒，这会儿先别按方向键。转完不会回到原来的位置，要用方向键转回来。", "开始", false)) { const r = await g.run("selfcheck", 60); if (isOK(r)) toast(firstLine(r.text) || "转好了"); }
+          }, g.busy))], "检查时门铃会自己上下左右转一圈，大约 20 秒，这会儿先别按方向键。转完不会回到原来的位置，要用方向键转回来。")];
     }),
     d.kind === "android" && section("有人来", rowGo("有人来就录、提醒", "", () => go(href("d", n, "monitor")))),
     (d.kind === "android" || d.kind === "iphone") && sc.region(["pending", "prefs"], () => phoneTools(sc, d)),

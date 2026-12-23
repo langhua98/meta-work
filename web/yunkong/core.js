@@ -332,6 +332,8 @@ function guessKind(name) {
 
 const ROOT = "/小橘推送/遥控";
 const isFolder = x => !!x.is_folder || x.type === "folder";
+/** 家里固定有的两台：自带，不用绑定。别的（安卓、iPhone）从云盘自动找，见 discover() */
+const BUILT_IN = ["前门", "监控"];
 
 const devices = {
   list: [], status: {}, discovering: null,
@@ -340,6 +342,13 @@ const devices = {
     const old = store.get("yk.target").trim();   // 旧网页选过的那台先放进来
     this.list = readJSON("yk.devices", null) || (old ? [{ name: old, alias: "", kind: guessKind(old) }] : []);
     this.status = readJSON("yk.status", {});
+    const gone = this.gone(), star = pref.get("star", "");   // star：0.5.0 里选的「放大看哪台」，现在就是排第一
+    for (const name of BUILT_IN) if (!this.get(name) && !gone.has(name)) this.list.push({ name, alias: "", kind: "camera" });
+    if (!readJSON("yk.sorted", false)) {   // 只排一次：选过的那台（没选过就是前门）放最前面，以后按设置里排的来
+      const i = this.list.findIndex(d => d.name === (this.get(star) ? star : "前门"));
+      if (i > 0) this.list.unshift(...this.list.splice(i, 1));
+      writeJSON("yk.sorted", true); writeJSON("yk.devices", this.list);
+    }
   },
   get(name) { return this.list.find(d => d.name === name); },
   title(name) { const d = this.get(name); return d ? d.alias || d.name : name; },
@@ -919,8 +928,6 @@ function what(e, d) {
   return e.labels && !/动静|感应/.test(e.labels) ? "看见" + e.labels : "有动静";
 }
 const howLong = ms => { const s = Math.round(ms / 1000); return s < 1 ? "" : s < 60 ? `${s} 秒` : `${Math.floor(s / 60)} 分${s % 60 ? ` ${s % 60} 秒` : ""}`; };
-/** 首页放大看的那台：自己选过的，不然门铃、监控、能看画面的，按这个顺序找 */
-const starDevice = () => devices.get(pref.get("star", "")) || devices.list.find(isDoor) || devices.list.find(d => d.kind === "camera") || devices.list.find(d => d.kind !== "computer") || null;
 
 function mimeOf(name) {
   const ext = name.toLowerCase().split(".").pop();

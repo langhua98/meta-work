@@ -2,7 +2,7 @@
 // 和 iPhone App（ios/）同样的功能、同一套协议。放在 GitHub Pages 上，没有后端，令牌和口令只存在这个浏览器里。
 "use strict";
 
-const VERSION = "0.5.0";
+const VERSION = "0.5.1";
 
 // ───────────────────────── 换页（网址 # 后面是哪一页） ─────────────────────────
 
@@ -60,111 +60,34 @@ const refreshBtn = cls => {
   return b;
 };
 
+/** 每台一个小窗，直接播；点进去才是控制。下面是今天谁来过 */
 function homePage(sc) {
   if (cfg.token) devices.discover();
-  const star = starDevice(), key = () => { const s = starDevice(); return `${s ? s.name : ""}|${devices.list.length > 0}`; }, was = key();
-  sc.on(["devices"], () => { if (key() !== was) route(); });   // 刚找到设备：换成有画面的样子
-  if (!star) {
-    const none = !cfg.token ? ["cloud-off", "还没连上小橘云盘", "填好云盘令牌，家里在用的设备会自己出现。", "去填令牌", () => go("#/settings")]
-      : !devices.list.length ? ["house", "还没有设备", "家里在用的设备会自己出现，也可以自己添加。", "添加设备", () => deviceEditor()] : null;
-    return { title: "家里", actions: [refreshBtn("round"), iconBtn("plus", "添加设备", () => deviceEditor())],
-      body: none ? h("div", { class: "empty big" }, icon(none[0]), h("b", {}, none[1]), h("p", {}, none[2]), btn(none[3], none[4], "primary"))
-        : h("div", { class: "rooms wrap" }, devices.list.map(d => roomCard(sc, d))) };
+  const mode = () => !cfg.token ? "token" : !devices.list.length ? "none" : "wins", was = mode();
+  sc.on(["devices"], () => { if (mode() !== was) route(); });
+  const actions = [refreshBtn("round"), iconBtn("plus", "添加设备", () => deviceEditor(), "round")];
+  if (was !== "wins") {
+    const none = was === "token" ? ["cloud-off", "还没连上小橘云盘", "填好云盘令牌，家里在用的设备会自己出现。", "去填令牌", () => go("#/settings")]
+      : ["house", "还没有设备", "家里在用的设备会自己出现，也可以自己添加。", "添加设备", () => deviceEditor()];
+    return { title: "家里", actions, body: h("div", { class: "empty big" }, icon(none[0]), h("b", {}, none[1]), h("p", {}, none[2]), btn(none[3], none[4], "primary")) };
   }
-  if (desk.matches) return deskPage(sc, star, { home: true });
-
-  // 手机：最上面是刚才来过的人，下面一排是今天的几次和现在
-  const n = star.name, p = hub.player(n), rec = recorders();
-  let sel = null;   // null = 自动挑最近来的人；"now" = 现在；不然是 [设备, 段名]
-  const items = () => {
-    const from = +dayStart(today()), all = rec.flatMap(d => Monitor.of(d.name).events.filter(e => e.at >= from && e.thumb).map(e => ({ d, e }))).sort((a, b) => b.e.at - a.e.at);
-    const man = all.filter(x => isPerson(x.e)).slice(0, 8);
-    return man.concat(all.filter(x => !isPerson(x.e)).slice(0, 8 - man.length)).sort((a, b) => a.e.at - b.e.at);
-  };
-  const id = x => `${x.d.name}|${x.e.name}`;
-  const cur = () => {
-    const l = items();
-    if (sel === "now") return null;
-    return sel && l.find(x => id(x) === sel) || l.filter(x => isPerson(x.e)).pop() || l[l.length - 1] || null;
-  };
-  const live = h("div", { class: "hero-live" }, snapImage(sc, n)), small = h("span", { class: "shot" }, snapImage(sc, n));
-  const hero = h("div", { class: "hero" }), strip = h("div", { class: "strip", role: "group", "aria-label": "今天的几次" });
-  let shown = null, sub = null;
-  const drawHero = () => {
-    const x = cur(), k = x ? id(x) + isPerson(x.e) : "now";
-    if (k === shown) return;
-    shown = k; if (sub) sub.end(); sub = new Scope();
-    const d = x ? x.d : star, name = devices.title(d.name);
-    const pic = x ? h("div", { class: "hero-pic" }, h("img", { src: jpg(x.e.thumb), alt: "" })) : live;
-    if (x) sharpen(sub, pic, x);
-    const time = h("b", { class: "hero-t" }, x ? fmt.hm(x.e.at) : fmt.hm(new Date()));
-    if (!x) sub.every(5000, () => { time.textContent = fmt.hm(new Date()); });
-    const to = x ? href("d", d.name, "at", x.e.name) : href("d", d.name);
-    hero.replaceChildren(pic, h("i", { class: "hero-shade" }), h("a", { class: "hero-a", href: to, "aria-label": x ? `看${name}${fmt.hm(x.e.at)}的录像` : `进去看${name}` }),
-      h("div", { class: "hero-in" }, h("div", { class: "grow" }, time, h("span", {}, x ? name + what(x.e, d) : name + "现在的样子")),
-        h("span", { class: "hero-go", "aria-hidden": "true" }, x ? [icon("play", "solid"), howLong(x.e.dur) || "看录像"] : "进去看")));
-    place();
-  };
-  /** 画布只有一块：选了「现在」就放大图里，不然放在下面的小图里 */
-  const place = () => {
-    const big = !cur();
-    if (watching && big && p.hasFrame && p.canvas.parentNode === small) p.shot(960, 0.8).then(b => b && devices.snapshot(n, b));   // 画布搬走了，小图留一张
-    if (watching) p.mount(big ? live : small);
-    lit();
-  };
-  const thumbs = new Map();
-  const nowBtn = h("button", { type: "button", onclick: () => { sel = "now"; draw(); } }, small, h("span", {}, "现在"));
-  const draw = () => {
-    const l = items(), x = cur();
-    const els = l.map(i => {
-      const k = `${id(i)}|${i.e.labels}|${i.e.thumb.length}`;
-      if (!thumbs.has(k)) thumbs.set(k, h("button", { type: "button", "aria-label": `${fmt.hm(i.e.at)}，${devices.title(i.d.name)}${what(i.e, i.d)}`, onclick: () => { sel = id(i); draw(); } },
-        h("span", { class: "shot" }, h("img", { src: jpg(i.e.thumb), alt: "" })), h("span", {}, fmt.hm(i.e.at))));
-      const el = thumbs.get(k), on = !!x && id(x) === id(i);
-      el.classList.toggle("on", on); el.setAttribute("aria-pressed", String(on));
-      return el;
-    });
-    nowBtn.classList.toggle("on", !x); nowBtn.setAttribute("aria-pressed", String(!x));
-    const all = [...els, nowBtn];
-    if (all.length !== strip.children.length || all.some((e, i) => strip.children[i] !== e)) {
-      strip.replaceChildren(...all); strip.classList.toggle("few", all.length <= 3);
-      const on = $(".on", strip); if (on) requestAnimationFrame(() => { strip.scrollLeft = on.offsetLeft - strip.clientWidth / 2 + on.offsetWidth / 2; });
-    }
-    drawHero();
-  };
-  let watching = false;
-  const check = () => {
-    const want = autoplay(star);
-    if (want === watching) return;
-    watching = want;
-    if (want) { hub.acquire(star, "tile"); place(); } else hub.release(star, "tile");
-  };
-  function lit() { for (const x of [live, small]) x.classList.toggle("on", p.hasFrame && p.canvas.parentNode === x); }
-  sc.on(["live:" + n], lit); lit();
-  sc.on(["mon"], draw); sc.on(["prefs", "status"], check);
-  draw(); check();
-  sc.leave(() => { if (sub) sub.end(); if (watching) hub.release(star, "tile"); });
-  for (const d of rec) Monitor.of(d.name).fresh(20000);
-  sc.every(60000, () => { if (!document.hidden) for (const d of rec) Monitor.of(d.name).fresh(45000); });
-  const rooms = sc.region(["devices"], s => { const l = devices.list.filter(d => d.name !== n); return l.length > 0 && h("div", { class: "rooms" }, l.map(d => roomCard(s, d))); });
-  return { title: "家里", bare: true, dark: true, body: h("div", { class: "home" }, hero,
-    h("header", { class: "home-h" }, h("h1", {}, "家里"), sc.region(["status", "live:" + n], () => warnTag(star)), refreshBtn("gl"), iconBtn("plus", "添加设备", () => deviceEditor(), "gl")),
-    h("div", { class: "home-s" }, strip, rooms)) };
-}
-
-/** 小图放大会糊：能从云盘边下边放的，取那一段里清楚的一帧盖上去。取不到就还是小图 */
-async function sharpen(sc, box, { d, e }) {
-  if (!e.video || !e.uploaded || navigator.connection && navigator.connection.saveData) return;
-  let url = null;
-  try { url = await cloud.streamURL(e.uploaded); } catch { return; }
-  if (!url || sc.dead) return;
-  const at = /感应|按门铃/.test(e.labels) ? 1 : Math.min(6, Math.max(1, e.dur / 2000));   // 有动静的前几秒还没人
-  const v = h("video", { playsinline: true, preload: "auto", tabindex: "-1", "aria-hidden": "true" });
-  v.muted = true;
-  v.addEventListener("loadeddata", () => { if (Math.abs(v.currentTime - at) < 0.3) v.classList.add("on"); else v.currentTime = Math.min(at, (v.duration || at) / 2); });
-  v.addEventListener("seeked", () => v.classList.add("on"));
-  sc.leave(() => { v.removeAttribute("src"); v.load(); });
-  v.src = `${url}#t=${at}`; box.append(v);
+  // 单数的时候第一台占一整行，下面两台一行，正好排满；只有一两台就都占一整行
+  const wins = sc.region(["devices"], s => { const l = devices.list; return l.map((d, i) => winCard(s, d, l.length < 3 || i === 0 && l.length % 2 === 1)); }, "wins");
+  const cards = new Map(), rec = recorders;
+  const visits = sc.region(["mon", "devices"], () => {
+    const l = rec().flatMap(d => Monitor.of(d.name).events.filter(e => fmt.key(e.at) === today()).map(e => ({ d, e }))).sort((a, b) => b.e.at - a.e.at);
+    if (!l.length) return null;
+    const show = l.filter(x => isPerson(x.e)).concat(l.filter(x => !isPerson(x.e))).slice(0, 4);   // 来人的排前面
+    return [h("div", { class: "day-h" }, h("h2", {}, "今天"), h("span", { class: "muted" }, sum(l.map(x => x.e))), h("a", { class: "more", href: "#/feed" }, "看全部", icon("chevron-right"))),
+      h("div", { class: "evs" }, show.map(({ d, e }) => {
+        const k = `${d.name}|${e.name}|${e.labels}|${e.dur}|${e.thumb.length}`;
+        if (!cards.has(k)) cards.set(k, evCard(e, d, { who: true, cls: "card", run: () => go(href("d", d.name, "at", e.name)) }));
+        return cards.get(k);
+      }))];
+  }, "feed-d");
+  for (const d of rec()) Monitor.of(d.name).fresh(20000);
+  sc.every(60000, () => { if (!document.hidden) for (const d of rec()) Monitor.of(d.name).fresh(45000); });
+  return { title: "家里", actions, body: [wins, visits] };
 }
 
 // ───────────────────────── 动态：谁来过、哪儿有动静 ─────────────────────────
@@ -266,18 +189,15 @@ function settingsPage(sc) {
       test], "地址空着就用家里的电脑。令牌在小橘云盘网页的「AI 助手」里建，要有上传权限，不然看不了实时画面。令牌和口令只存在这个浏览器里，别在公用电脑上记住。"),
     section("口令", h("div", { class: "line" }, field("password", "yk.pair", "空着就是 0", "口令", v => store.set("yk.pair", v))),
       "要和设备上填的一样，不一样它不听。哪台的口令不同，就在那台的「改名字和口令」里单独填。监控、门铃没单独填就用 0。"),
-    section("首页", sc.region(["prefs", "devices"], () => { const s = starDevice(); return [
-      h("button", { type: "button", class: "line tap", onclick: () => menu("首页放大看哪台", devices.list.filter(hasVideo).map(d => [devices.title(d.name), s && s.name === d.name ? "check" : "", () => pref.set("star", d.name)])) },
-        h("span", { class: "grow" }, "放大看哪台"), h("span", { class: "muted val" }, s ? devices.title(s.name) : "还没有设备"), icon("chevron-right", "faint")),
-      h("div", { class: "line wrap" }, h("span", { class: "grow" }, "小画面自动播"), seg(modes, tileMode(), v => pref.set("tiles", v), { name: "小画面自动播" }))]; }),
-      "小画面自动播低清晰度的实时画面，不带声音；离开首页、网页退到后台就停。快没电又没插电的不自动播，省它的电。选「不播」就只显示上次的画面。"
+    section("首页", sc.region(["prefs"], () => h("div", { class: "line wrap" }, h("span", { class: "grow" }, "小窗自动播"), seg(modes, tileMode(), v => pref.set("tiles", v), { name: "小窗自动播" }))),
+      "小窗自动播低清晰度的实时画面，不带声音；离开首页、网页退到后台就停。快没电又没插电的不自动播，省它的电。选「不播」就只显示上次的画面。"
       + (net.known ? "" : "这个浏览器不告诉网页是不是在用 Wi-Fi，所以没有「只在 Wi-Fi 下」。")),
     sc.region(["devices"], () => section("设备", [devices.list.map((d, i) => h("div", { class: "line clip" },
       h("button", { type: "button", class: "clip-go", onclick: () => deviceEditor(d) }, h("span", { class: "sq" }, icon(KINDS[d.kind].icon)), titled(devices.title(d.name), KINDS[d.kind].short + (d.alias ? " · " + d.name : ""))),
       h("button", { type: "button", class: "round faint", "aria-label": `${devices.title(d.name)}往上移`, title: "往上移", disabled: i === 0, onclick: () => devices.move(i, -1) }, icon("arrow-up")),
       h("button", { type: "button", class: "round faint", "aria-label": `${devices.title(d.name)}往下移`, title: "往下移", disabled: i === devices.list.length - 1, onclick: () => devices.move(i, 1) }, icon("arrow-down")))),
     h("button", { type: "button", class: "line tap accent", onclick: () => deviceEditor() }, icon("plus"), h("span", { class: "grow" }, "添加设备"))],
-    "点一台可以改名字、口令，也能删掉。按箭头换首页上的顺序。")),
+    "点一台可以改名字、口令，也能删掉。按箭头换首页上的顺序，排第一的那个小窗最大。")),
     section("记录", h("a", { class: "line tap", href: "#/events" }, h("span", { class: "grow" }, "最近做过的"), icon("chevron-right", "faint"))),
     section("关于", [line("版本", "网页版 " + VERSION), h("a", { class: "line tap", href: "https://github.com/langhua98/yunkong", target: "_blank", rel: "noopener" }, h("span", { class: "grow" }, "源码（GitHub）"), icon("chevron-right", "faint"))]),
   ];
