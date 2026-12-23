@@ -2,7 +2,7 @@
 // 和 iPhone App（ios/）同样的功能、同一套协议。放在 GitHub Pages 上，没有后端，令牌和口令只存在这个浏览器里。
 "use strict";
 
-const VERSION = "0.5.1";
+const VERSION = "0.5.2";
 
 // ───────────────────────── 换页（网址 # 后面是哪一页） ─────────────────────────
 
@@ -75,18 +75,18 @@ function homePage(sc) {
   const wins = sc.region(["devices"], s => { const l = devices.list; return l.map((d, i) => winCard(s, d, l.length < 3 || i === 0 && l.length % 2 === 1)); }, "wins");
   const cards = new Map(), rec = recorders;
   const visits = sc.region(["mon", "devices"], () => {
-    const l = rec().flatMap(d => Monitor.of(d.name).events.filter(e => fmt.key(e.at) === today()).map(e => ({ d, e }))).sort((a, b) => b.e.at - a.e.at);
+    const l = rec().flatMap(d => visitsOf(d, Monitor.of(d.name).events.filter(e => fmt.key(e.at) === today()))).sort((a, b) => b.from - a.from);
     if (!l.length) return null;
-    const show = l.filter(x => isPerson(x.e)).concat(l.filter(x => !isPerson(x.e))).slice(0, 4);   // 来人的排前面
-    return [h("div", { class: "day-h" }, h("h2", {}, "今天"), h("span", { class: "muted" }, sum(l.map(x => x.e))), h("a", { class: "more", href: "#/feed" }, "看全部", icon("chevron-right"))),
-      h("div", { class: "evs" }, show.map(({ d, e }) => {
-        const k = `${d.name}|${e.name}|${e.labels}|${e.dur}|${e.thumb.length}`;
-        if (!cards.has(k)) cards.set(k, evCard(e, d, { who: true, cls: "card", run: () => go(href("d", d.name, "at", e.name)) }));
-        return cards.get(k);
-      }))];
+    // 首页只放认得出的，来人的排前面；光线、树影那些去「动态」里看
+    const good = l.filter(v => isKnown(v.e)), show = good.filter(v => isPerson(v.e)).concat(good.filter(v => !isPerson(v.e))).slice(0, 4);
+    return [h("div", { class: "day-h" }, h("h2", {}, "今天"), h("span", { class: "muted" }, sum(l)), h("a", { class: "more", href: "#/feed" }, "看全部", icon("chevron-right"))),
+      show.length ? h("div", { class: "evs" }, show.map(v => {
+        if (!cards.has(v.key)) cards.set(v.key, evCard(v, { who: true, cls: "card", run: () => go(href("d", v.d.name, "at", v.e.name)) }));
+        return cards.get(v.key);
+      })) : h("p", { class: "nothing" }, "今天没看到有人")];
   }, "feed-d");
-  for (const d of rec()) Monitor.of(d.name).fresh(20000);
-  sc.every(60000, () => { if (!document.hidden) for (const d of rec()) Monitor.of(d.name).fresh(45000); });
+  for (const d of rec()) Monitor.of(d.name).today(20000);
+  sc.every(60000, () => { if (!document.hidden) for (const d of rec()) Monitor.of(d.name).today(45000); });
   return { title: "家里", actions, body: [wins, visits] };
 }
 
@@ -96,15 +96,15 @@ function feedPage(sc, only) {
   let who = only && devices.get(only) ? only : "", day = today(), dotKey = "";
   const open = new Set(), cards = new Map();
   const list = () => (who ? [devices.get(who)] : recorders()).filter(Boolean), mons = () => list().map(d => Monitor.of(d.name));
-  const load = () => { for (const m of mons()) m.fresh(20000); };
+  const load = () => { for (const m of mons()) m.today(20000); };
   const dots = () => new Set(mons().flatMap(m => m.events.filter(isPerson).map(e => fmt.key(e.at))));
   const pick = k => { day = k; for (const m of mons()) m.back(+dayStart(k), 8); bus.emit("fday", "feed"); };
   const strip = sc.region(["fday"], () => { const d = dots(); dotKey = [...d].join(); return dayStrip(day, d, pick); });
   sc.on(["mon"], () => { if ([...dots()].join() !== dotKey) bus.emit("fday"); });
-  const open1 = (d, e) => go(href("d", d.name, "at", e.name));
-  const card = (x, big) => {
-    const { d, e } = x, k = `${big}|${d.name}|${e.name}|${e.labels}|${e.dur}|${e.thumb.length}`;
-    if (!cards.has(k)) cards.set(k, big ? evBig(e, d, () => open1(d, e)) : evCard(e, d, { who: true, cls: "card", run: () => open1(d, e) }));
+  const open1 = v => () => go(href("d", v.d.name, "at", v.e.name));
+  const card = (v, big) => {
+    const k = big + "|" + v.key;
+    if (!cards.has(k)) cards.set(k, big ? evBig(v, open1(v)) : evCard(v, { who: true, cls: "card", run: open1(v) }));
     return cards.get(k);
   };
   const body = sc.region(["mon", "feed", "devices"], () => {
@@ -112,17 +112,22 @@ function feedPage(sc, only) {
     // 有的设备只问到昨天，有的问到上周：都问到的那段时间才列出来，免得漏
     const floor = Math.max(0, ...ms.filter(m => m.more && m.events.length).map(m => +m.events[m.events.length - 1].at));
     const to = +dayStart(day) + 86400000;
-    const all = list().flatMap(d => Monitor.of(d.name).events.filter(e => e.at < to && e.at >= floor).map(e => ({ d, e }))).sort((a, b) => b.e.at - a.e.at);
-    const quiet = list().filter(d => Monitor.of(d.name).failed).map(d => devices.title(d.name));
-    const days = byDay(all, x => x.e.at);
-    if (!all.some(x => fmt.key(x.e.at) === day)) days.unshift([fmt.dayTitle(dayStart(day)), []]);
+    const all = list().flatMap(d => visitsOf(d, Monitor.of(d.name).events.filter(e => e.at < to && e.at >= floor))).sort((a, b) => b.from - a.from);
+    const quiet = list().filter(d => Monitor.of(d.name).failed).map(d => devices.title(d.name)), blind = list().filter(d => !canTell(d));
+    const days = byDay(all, v => new Date(v.from));
+    if (!all.some(v => fmt.key(new Date(v.from)) === day)) days.unshift([fmt.dayTitle(dayStart(day)), []]);
     return [
       days.slice(0, 7).map(([t, l]) => {
-        const man = l.filter(x => isPerson(x.e)), big = man.length <= 4 ? man : man.slice(0, 1), rest = l.filter(x => !big.includes(x)), most = open.has(t) ? 999 : 12;
-        return h("section", { class: "feed-d" }, h("div", { class: "day-h" }, h("h2", {}, t), h("span", { class: "muted" }, sum(l.map(x => x.e)))),
-          !l.length && h("p", { class: "nothing" }, busy ? [spin(), " 正在看有没有人来过…"] : !cfg.token ? "先在设置里填云盘令牌" : t === "今天" ? "今天还没人来过，也没动静" : "这天没人来过，也没动静"),
-          big.map(x => card(x, true)), rest.length > 0 && h("div", { class: "evs" }, rest.slice(0, most).map(x => card(x, false))),
-          rest.length > most && btn(`还有 ${rest.length - most} 次`, () => { open.add(t); bus.emit("feed"); }, "block soft"));
+        // 只看一台、那台又认不出人：动静直接列。不然认得出的在上面，别的动静收起来
+        const flat = who && blind.length, main = flat ? l : l.filter(v => isKnown(v.e)), other = flat ? [] : l.filter(v => !isKnown(v.e)), show = open.has("fold" + t);
+        const man = main.filter(v => isPerson(v.e)), big = man.length <= 4 ? man : man.slice(0, 1), rest = main.filter(v => !big.includes(v)), most = open.has(t) ? 999 : 12;
+        const deaf = [...new Set(other.map(v => v.d))].filter(d => blind.includes(d)).map(d => devices.title(d.name));
+        return h("section", { class: "feed-d" }, h("div", { class: "day-h" }, h("h2", {}, t), h("span", { class: "muted" }, sum(l))),
+          !main.length && h("p", { class: "nothing" }, busy ? [spin(), " 正在看有没有人来过…"] : !cfg.token ? "先在设置里填云盘令牌" : (t === "今天" ? "今天" : "这天") + (l.length ? "没看到有人" : "没人来过，也没动静")),
+          big.map(v => card(v, true)), rest.length > 0 && h("div", { class: "evs" }, rest.slice(0, most).map(v => card(v, false))),
+          rest.length > most && btn(`还有 ${rest.length - most} 次`, () => { open.add(t); bus.emit("feed"); }, "block soft"),
+          other.length > 0 && foldBtn(other.length, show, () => { if (show) open.delete("fold" + t); else open.add("fold" + t); bus.emit("feed"); }),
+          show && [deaf.length > 0 && h("p", { class: "note" }, `${deaf.join("、")}还认不出人，它的动静都在这里`), h("div", { class: "evs" }, other.slice(0, 60).map(v => card(v, false)))]);
       }),
       quiet.length > 0 && h("p", { class: "note mid" }, `${quiet.join("、")}没回话，它的先没列出来`),
       more && btn(busy ? "正在找…" : "更早的", () => { for (const m of mons()) if (m.more) m.loadEvents(true); }, "block soft", { disabled: busy })];

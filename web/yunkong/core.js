@@ -723,8 +723,14 @@ async function relayCall(dev, action, extra = {}, wait = 30, note = () => {}) {
   return null;
 }
 
-const eventOf = o => ({ name: o.name || "", at: new Date(Number(o.at) || 0), dur: o.dur || 0, motions: o.motions ?? 1,
-  video: !!o.video, uploaded: o.uploaded || "", size: o.size || 0, labels: o.labels || "", sound: !!o.sound, thumb: o.thumb || "" });
+/** thumb：小图。手机和门铃直接给图（base64），监控给的是云盘路径（放在 pic，显示的时候再去取）。
+    person：家里电脑看过画面，有人 true、没人 false；没看过是 null，就按 labels 算 */
+const eventOf = o => {
+  const t = String(o.thumb || ""), path = /\.(jpe?g|png|webp)$/i.test(t);
+  return { name: o.name || "", at: new Date(Number(o.at) || 0), dur: o.dur || 0, motions: o.motions ?? 1,
+    video: !!o.video, uploaded: o.uploaded || "", size: o.size || 0, labels: o.labels || "", sound: !!o.sound,
+    person: typeof o.person === "boolean" ? o.person : null, thumb: path ? "" : t, pic: path ? t : o.pic || "" };
+};
 
 /** 一台设备的录像列表和移动侦测设置。变了就 emit("mon") */
 class Monitor {
@@ -831,6 +837,10 @@ class Monitor {
   async back(to, pages = 6) {
     while (pages-- > 0 && this.more && this.events.length && this.events[this.events.length - 1].at > to) if (!await this.loadEvents(true)) return;
   }
+  /** 把今天的都问来：动静多的时候一页 30 条不够，早一点来的人会漏掉 */
+  today(maxAge) {
+    return this.getting ||= (async () => { await this.fresh(maxAge); await this.back(+dayStart(today()), 5); })().catch(() => {}).finally(() => { this.getting = null; });
+  }
   /** 重新拉最新一页，找同一段（看它传上云盘没有），顺便更新列表里的这一条 */
   async latest(e) {
     const r = await this.call("events", { limit: 30 });
@@ -919,14 +929,47 @@ Monitor.all = {};
 /** 会记下有人来、有动静的：监控、门铃（家里电脑记）、安卓（手机自己记） */
 const recorders = () => devices.list.filter(d => d.kind === "camera" || d.kind === "android");
 const isDoor = d => d.kind === "camera" && (cams.bell(d.name) || /门铃|前门/.test(d.name + d.alias));
-const isPerson = e => !e.sound && /人/.test(e.labels);
+const isBell = e => /按门铃/.test(e.labels);
+const isPerson = e => !e.sound && (isBell(e) || (e.person ?? /人/.test(e.labels)));
+/** 认得出是什么的：人、猫、狗、车。别的（光线、树影、没看清的）都是「别的动静」 */
+const isKnown = e => isPerson(e) || !e.sound && !!e.labels && !/动静|感应/.test(e.labels);
 /** 这一段是什么事：「有人来过」「有人按门铃」「看见猫」「有动静」 */
 function what(e, d) {
   if (e.sound) return "有声音";
-  if (/按门铃/.test(e.labels)) return "有人按门铃";
+  if (isBell(e)) return "有人按门铃";
+  if (isPerson(e) && e.person === null && /感应/.test(e.labels)) return "可能有人来";   // 只是热感应，没人看过画面
   if (isPerson(e)) return d && isDoor(d) ? "有人来过" : "有人";
   return e.labels && !/动静|感应/.test(e.labels) ? "看见" + e.labels : "有动静";
 }
+
+/** 同一台前后隔不到 3 分钟的几段算同一次，只占一张卡片：[{d, e: 最该看的那段, all: 这一次的每一段, from, to}]，新的在前。
+    认得出的（人、猫）先归到一起，旁边的动静并进去；剩下的动静自己归 */
+function visitsOf(d, events) {
+  const GAP = 180000, old = [...events].sort((a, b) => a.at - b.at), out = [];
+  const group = (list, into) => {
+    let v = null;
+    for (const e of list) {
+      const end = +e.at + (e.dur || 0);
+      if (v && +e.at - v.to <= GAP) { v.all.push(e); v.to = Math.max(v.to, end); } else into.push(v = { d, all: [e], from: +e.at, to: end });
+    }
+  };
+  group(old.filter(isKnown), out);
+  const rest = old.filter(e => !isKnown(e)).filter(e => {
+    const v = out.find(v => +e.at + (e.dur || 0) >= v.from - GAP && +e.at <= v.to + GAP);
+    if (v) (v.near ||= []).push(e);
+    return !v;
+  });
+  for (const v of out) if (v.near) { v.all = v.all.concat(v.near).sort((a, b) => a.at - b.at); delete v.near; }
+  group(rest, out);
+  const rank = e => (isBell(e) ? 8 : 0) + (isPerson(e) ? e.person ? 6 : 4 : isKnown(e) ? 2 : 0) + (e.thumb || e.pic ? 1 : 0);
+  for (const v of out) {
+    v.e = v.all.reduce((a, b) => rank(b) > rank(a) ? b : a);
+    v.key = [d.name, v.e.name, v.all.length, v.e.labels, v.e.person, v.e.dur, v.e.thumb.length, v.e.pic].join("|");
+  }
+  return out.sort((a, b) => b.from - a.from);
+}
+/** 这台认不认得出人。从来没认出过的（监控只看画面动没动），动静就直接列出来 */
+const canTell = d => Monitor.of(d.name).events.some(isKnown);
 const howLong = ms => { const s = Math.round(ms / 1000); return s < 1 ? "" : s < 60 ? `${s} 秒` : `${Math.floor(s / 60)} 分${s % 60 ? ` ${s % 60} 秒` : ""}`; };
 
 function mimeOf(name) {

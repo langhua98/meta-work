@@ -139,7 +139,11 @@ class Viewer {
       this.play.leave(() => { if (got.blob) URL.revokeObjectURL(got.url); });
       return this.show(h("audio", { controls: true, autoplay: true, src: got.url }));
     }
-    const v = clipVideo(this.play, got, () => this.m.fetch(e), this.say, l => { this.got = l; this.changed(); });
+    const v = clipVideo(this.play, got, () => this.m.fetch(e), this.say, l => { this.got = l; this.changed(); }), sub = this.play;
+    v.addEventListener("ended", () => {   // 同一次后面还有几段，接着放
+      const next = this.visit(e).all.find(x => x.at > e.at && x.video && !x.sound);
+      if (!sub.dead && next) this.playEvent(next);
+    });
     v.addEventListener("timeupdate", () => { if (!v.seeking) { this.head = +e.at + v.currentTime * 1000; bus.emit("vhead"); } });
     this.show(v);
   }
@@ -207,12 +211,17 @@ class Viewer {
     for (const e of (this.recs[day] || { events: [] }).events) if (!list.some(x => x.name === e.name || Math.abs(x.at - e.at) < 3000)) list.push(e);
     return list.sort((a, b) => b.at - a.at);
   }
+  /** 这一段属于哪一次 */
+  visit(e) { return visitsOf(this.d, this.marks(fmt.key(e.at))).find(v => v.all.some(x => x.name === e.name)) || { d: this.d, e, all: [e], from: +e.at, to: +e.at + e.dur }; }
+  /** 删掉这一次：几段一起删 */
   async remove() {
-    const e = this.e;
-    if (!e || !await confirmBox("删掉这段？", this.d.kind === "camera" ? "会挪进云盘的回收站，30 天内能找回来。" : "那台手机上的这一段会被删掉。", "删掉")) return;
-    const r = await this.m.del(e);
-    if (!isOK(r)) return toast(this.m.note || "没删掉");
-    for (const k in this.recs) this.recs[k].events = this.recs[k].events.filter(x => x.name !== e.name);
+    const e = this.e, all = e ? this.visit(e).all : [], n = all.length;
+    if (!e || !await confirmBox(n > 1 ? `删掉这一次的 ${n} 段？` : "删掉这段？", this.d.kind === "camera" ? "会挪进云盘的回收站，30 天内能找回来。" : "会从那台手机上删掉，找不回来。", "删掉")) return;
+    for (const x of all) {
+      const r = await this.m.del(x);
+      if (!isOK(r)) return toast(this.m.note || "没删掉");
+      for (const k in this.recs) this.recs[k].events = this.recs[k].events.filter(y => y.name !== x.name);
+    }
     toast("删掉了"); if (this.e === e && !this.sc.dead) this.live();
   }
   keep() {
@@ -393,13 +402,43 @@ function talkButton(sc, d, cls = "") {
 
 // ───────────────────────── 有人来的卡片 ─────────────────────────
 
-const evPic = (e, big) => h("span", { class: "ev-pic" }, e.thumb ? h("img", { src: jpg(e.thumb), alt: "", loading: "lazy" }) : h("span", { class: "no" }, icon(e.sound ? "audio-lines" : "image")),
-  !big && (e.video || e.sound) && h("span", { class: "len" }, icon("play", "solid"), howLong(e.dur)));
-/** 小卡片。who：写上是哪台 */
-const evCard = (e, d, { who, on, run, cls = "" } = {}) => h("button", { type: "button", class: `evc ${cls}` + (on ? " on" : ""), onclick: run, "aria-pressed": on === undefined ? undefined : String(!!on) },
-  evPic(e), h("span", { class: "evc-t" }, h("b", {}, fmt.hm(e.at)), h("span", {}, (who ? devices.title(d.name) : "") + what(e, d))));
+/** 有动静那一刻的图。给的是云盘路径就去取；没有图就用录像里的一帧；都没有才画个图标 */
+function evPic(e, extra) {
+  const el = h("span", { class: "ev-pic" }), none = h("span", { class: "no" }, icon(e.sound ? "audio-lines" : "image"));
+  const later = () => { el.prepend(none); if (e.pic || e.video && !e.sound && e.uploaded) whenSeen(el, () => findPic(e).then(x => { if (x) none.replaceWith(x); }).catch(() => {})); };
+  if (e.thumb) { const i = h("img", { src: jpg(e.thumb), alt: "", loading: "lazy" }); i.addEventListener("error", () => { i.remove(); later(); }); el.prepend(i); } else later();
+  if (extra) el.append(extra);
+  return el;
+}
+const seen = new IntersectionObserver(l => { for (const x of l) if (x.isIntersecting) { seen.unobserve(x.target); const f = x.target.onseen; x.target.onseen = null; if (f) f(); } }, { rootMargin: "120px" });
+const whenSeen = (el, f) => { el.onseen = f; seen.observe(el); };
+const picURL = new Map();   // 取过的小图，换页回来不用再取
+let picLine = [Promise.resolve(), Promise.resolve()], picTurn = 0;   // 一次最多取两张，不和直播抢网
+function findPic(e) {
+  const k = picTurn++ % 2, run = async () => {
+    if (e.pic) {
+      if (!picURL.has(e.pic)) { const b = await cloud.read(e.pic).catch(() => null); picURL.set(e.pic, b ? URL.createObjectURL(b) : ""); }
+      if (picURL.get(e.pic)) return h("img", { src: picURL.get(e.pic), alt: "" });
+    }
+    if (!e.video || !e.uploaded) return null;
+    const url = await cloud.streamURL(e.uploaded);
+    if (!url) return null;
+    const v = h("video", { preload: "metadata", playsinline: true, tabindex: "-1", "aria-hidden": "true", src: url + "#t=1" });
+    v.muted = true;
+    return new Promise(ok => { v.addEventListener("loadeddata", () => ok(v), { once: true }); v.addEventListener("error", () => ok(null), { once: true }); setTimeout(() => ok(null), 15000); });
+  };
+  return picLine[k] = picLine[k].then(run, run);
+}
+const isOn = (v, vw) => !!vw.e && v.d.name === vw.d.name && v.all.some(e => e.name === vw.e.name);
+/** 小卡片：一次来访一张。who：写上是哪台 */
+const evCard = (v, { who, on, run, cls = "" } = {}) => h("button", { type: "button", class: `evc ${cls}` + (on ? " on" : ""), onclick: run, "aria-pressed": on === undefined ? undefined : String(!!on) },
+  evPic(v.e, (v.e.video || v.e.sound) && h("span", { class: "len" }, icon("play", "solid"), v.all.length > 1 ? v.all.length + " 段" : howLong(v.e.dur))),
+  h("span", { class: "evc-t" }, h("b", {}, fmt.hm(new Date(v.from))), h("span", {}, (who ? devices.title(v.d.name) : "") + what(v.e, v.d))));
 /** 大图卡片（动态里人来过） */
-const evBig = (e, d, run) => h("button", { type: "button", class: "evb", onclick: run }, evPic(e, true),
-  h("span", { class: "evb-t" }, h("b", {}, fmt.hm(e.at)), h("span", {}, devices.title(d.name) + what(e, d))),
-  (e.video || e.sound) && h("span", { class: "evb-p" }, icon("play", "solid"), howLong(e.dur) || "看录像"));
-const sum = l => { const m = l.filter(isPerson).length; return [m && `来人 ${m} 次`, l.length - m && `动静 ${l.length - m} 次`].filter(Boolean).join("，"); };
+const evBig = (v, run) => h("button", { type: "button", class: "evb", onclick: run }, evPic(v.e),
+  h("span", { class: "evb-t" }, h("b", {}, fmt.hm(new Date(v.from))), h("span", {}, devices.title(v.d.name) + what(v.e, v.d) + (v.to - v.from > 300000 ? "，到 " + fmt.hm(new Date(v.to)) : ""))),
+  (v.e.video || v.e.sound) && h("span", { class: "evb-p" }, icon("play", "solid"), v.all.length > 1 ? v.all.length + " 段" : howLong(v.e.dur) || "看录像"));
+/** 收起来的「别的动静」：点一下才列出来 */
+const foldBtn = (n, open, run) => btn([open ? "收起别的动静" : `别的动静 ${n} 次`, icon(open ? "chevron-up" : "chevron-down")], run, "block soft fold", { "aria-expanded": String(open) });
+/** 「来人 2 次，动静 3 次」，按次数算，不按段数 */
+const sum = vs => { const l = vs.map(v => v.e), m = l.filter(isPerson).length; return [m && `来人 ${m} 次`, l.length - m && `动静 ${l.length - m} 次`].filter(Boolean).join("，"); };

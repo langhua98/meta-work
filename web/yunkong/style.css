@@ -162,7 +162,7 @@ button:disabled { opacity: .4; cursor: default; }
 .evs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(150px, 46%), 1fr)); gap: 16px 12px; padding-top: 4px; } .evs + .block { margin-top: 14px; }
 .nothing { padding: 14px 0 6px; color: var(--muted); } .nothing .spin { margin-right: 6px; }
 .evc { display: block; min-width: 0; min-height: 0; padding: 0; border-radius: 16px; background: none; text-align: left; font-weight: 400; }
-.ev-pic { position: relative; display: block; aspect-ratio: 16 / 9; border-radius: 16px; overflow: hidden; background: var(--track); } .ev-pic img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.ev-pic { position: relative; display: block; aspect-ratio: 16 / 9; border-radius: 16px; overflow: hidden; background: var(--track); } .ev-pic :is(img, video) { display: block; width: 100%; height: 100%; object-fit: cover; } .ev-pic video { pointer-events: none; }
 .evc.on .ev-pic { outline: 3px solid var(--blue); outline-offset: 3px; }
 .len { position: absolute; right: 7px; bottom: 7px; height: 24px; padding: 0 9px 0 7px; border-radius: 12px; display: flex; align-items: center; gap: 4px; background: rgb(6 18 44 / .66); color: #fff; font-size: 13px; font-weight: 600; } .len .ic { width: 11px; height: 11px; } .len .ic:last-child { margin-right: -2px; }
 .evc-t { display: flex; align-items: baseline; gap: 7px; margin-top: 7px; } .evc-t span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

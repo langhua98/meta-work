@@ -76,25 +76,32 @@ function dayList(sc, vw, side) {
   const { d } = vw, cards = new Map();
   let picking = false, shown = vw.day, most = 8;
   const dots = () => new Set(vw.m.events.filter(isPerson).map(e => fmt.key(e.at)));
-  const card = e => {
-    const k = `${e.name}|${e.labels}|${e.dur}|${e.thumb.length}`;
-    let el = cards.get(k);
-    if (!el) cards.set(k, el = evCard(e, d, { on: false, run: () => vw.playEvent(e), cls: side ? "side" : "" }));
-    const on = !!vw.e && vw.e.name === e.name;
+  const card = v => {
+    let el = cards.get(v.key);
+    if (!el) cards.set(v.key, el = evCard(v, { on: false, run: () => vw.playEvent(v.e), cls: side ? "side" : "" }));
+    const on = isOn(v, vw);
     el.classList.toggle("on", on); el.setAttribute("aria-pressed", String(on));
     return el;
   };
-  const group = day => { const l = vw.marks(day); return [h("div", { class: "evs" }, l.slice(0, most).map(card)), l.length > most && btn(`还有 ${l.length - most} 次`, () => { most += 24; bus.emit("vday"); }, "block soft")]; };
+  const grid = l => h("div", { class: "evs" }, l.map(card)), open = new Set();
+  /** 一天的：认得出的在上面，别的动静收起来，点一下才列 */
+  const group = (day, l) => {
+    const tell = canTell(d), main = tell ? l.filter(v => isKnown(v.e)) : l, rest = tell ? l.filter(v => !isKnown(v.e)) : [], show = open.has(day) || rest.some(v => isOn(v, vw));
+    return [main.length ? grid(main.slice(0, most)) : h("p", { class: "nothing" }, day === today() ? "今天没看到有人" : "这天没看到有人"),
+      main.length > most && btn(`还有 ${main.length - most} 次`, () => { most += 24; bus.emit("vday"); }, "block soft"),
+      rest.length > 0 && foldBtn(rest.length, show, () => { if (show) { open.delete(day); if (rest.some(v => isOn(v, vw))) vw.live(); } else open.add(day); bus.emit("vday"); }), show && grid(rest.slice(0, 60))];
+  };
+  const visits = day => visitsOf(d, vw.marks(day));
   sc.on(["vw"], () => { if (vw.day !== shown) { shown = vw.day; most = 8; bus.emit("pick"); } });
   return h("div", { class: "day-list" },
-    sc.region(["vw", "vday", "mon", "pick"], () => h("div", { class: "day-h" }, h("h2", {}, fmt.dayTitle(dayStart(vw.day))), h("span", { class: "muted" }, side ? sum(vw.marks(vw.day)) : ""),
+    sc.region(["vw", "vday", "mon", "pick"], () => h("div", { class: "day-h" }, h("h2", {}, fmt.dayTitle(dayStart(vw.day))), h("span", { class: "muted" }, side ? sum(visits(vw.day)) : ""),
       h("button", { type: "button", class: "more", "aria-expanded": String(picking), onclick: () => { picking = !picking; if (!picking && vw.day !== today()) vw.live(); bus.emit("pick"); } }, picking ? "收起" : "别的日子", icon(picking ? "chevron-up" : "chevron-right")))),
     sc.region(["pick"], () => picking && dayStrip(vw.day, dots(), k => vw.openDay(k))),
     sc.region(["vw", "vday", "mon"], () => {
-      const now = vw.marks(vw.day), y = new Date(); y.setDate(y.getDate() - 1);
-      const yk = fmt.key(y), before = vw.day === today() ? vw.marks(yk) : [], busy = vw.m.inflight > 0 || !!vw.asking[vw.day];
-      return [now.length ? group(vw.day) : h("p", { class: "nothing" }, busy ? [spin(), " 正在看有没有人来过…"] : vw.m.failed && !vw.m.events.length ? vw.m.note || "没问到，等一会儿再看" : vw.day === today() ? "今天还没人来过" : "这天没人来过，也没动静"),
-        before.length > 0 && [h("div", { class: "day-h" }, h("h2", {}, "昨天"), h("span", { class: "muted" }, side ? sum(before) : "")), group(yk)],
+      const now = visits(vw.day), y = new Date(); y.setDate(y.getDate() - 1);
+      const yk = fmt.key(y), before = vw.day === today() ? visits(yk) : [], busy = vw.m.inflight > 0 || !!vw.asking[vw.day];
+      return [now.length ? group(vw.day, now) : h("p", { class: "nothing" }, busy ? [spin(), " 正在看有没有人来过…"] : vw.m.failed && !vw.m.events.length ? vw.m.note || "没问到，等一会儿再看" : vw.day === today() ? "今天还没人来过" : "这天没人来过，也没动静"),
+        before.length > 0 && [h("div", { class: "day-h" }, h("h2", {}, "昨天"), h("span", { class: "muted" }, side ? sum(before) : "")), group(yk, before)],
         h("a", { class: "more all", href: href("feed", d.name) }, "看全部", icon("chevron-right"))];
     }));
 }
