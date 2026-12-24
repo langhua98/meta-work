@@ -929,6 +929,35 @@ async function relayCall(dev, action, extra = {}, wait = 30, note = () => {}) {
   return null;
 }
 
+/** 录像一直开着，不给关：打开设备页、录像设置时看一眼，关着的就替他打开。变了就 emit("rec")
+    state："" 没问到；on 开着；opening 正在打开；fresh 刚打开，还没录到东西；off 打不开；stopped 开着，可是停了。后两种原因在 note */
+const always = {
+  all: {},
+  of(name) { return this.all[name] ||= { state: "", note: "", at: 0, asking: null }; },
+  /** 太久没看才看；正在看就等那一次。回家里电脑最后说的 {settings, status}，没问到是 null，原因给 note */
+  keep(name, maxAge = 60000, note = () => {}) {
+    const a = this.of(name);
+    if (a.asking) return a.asking;
+    if (Date.now() - a.at < maxAge) return Promise.resolve(null);
+    a.at = Date.now();
+    return a.asking = this.look(name, a, note).finally(() => { a.asking = null; });
+  },
+  async look(name, a, note) {
+    const put = (state, why = "") => { a.state = state; a.note = why; bus.emit("rec"); };
+    const r = await relayCall(name, "rec_get", {}, 25, note);
+    if (!r || r.ok === false || !r.settings) return r;
+    const off = ["continuous", "motion"].filter(k => r.settings[k] === false);
+    if (!off.length) { const s = r.status || {}; put(s.why_not && !s.recording ? "stopped" : "on", s.why_not); return r; }
+    put("opening");
+    let said = "";
+    const w = await relayCall(name, "rec_set", Object.fromEntries(off.map(k => [k, true])), 25, t => { said = t; });
+    const now = { ...r.settings, ...(w && w.settings || (w && w.ok !== false ? Object.fromEntries(off.map(k => [k, true])) : {})) };
+    if (off.every(k => now[k] === true)) put("fresh");
+    else { a.at = 0; put("off", w ? w.ok === false && firstLine(w.text) || "家里电脑没照做" : said || "家里电脑没回话"); }
+    return { ok: true, settings: now, status: w && w.status || r.status };
+  },
+};
+
 /** thumb：小图。手机和门铃直接给图（base64），监控给的是云盘路径（放在 pic，显示的时候再去取）。
     person：家里电脑看过画面，有人 true、没人 false；没看过是 null，就按 labels 算 */
 const eventOf = o => {

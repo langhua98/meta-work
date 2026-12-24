@@ -11,7 +11,9 @@ function openViewer(sc, d, at) {
   const vw = new Viewer(sc, d), n = d.name, c = cams.of(n);
   if (d.kind === "camera") (async () => {
     if (!c.at || Date.now() - c.at > 60000) { c.at = Date.now(); await cams.load(n); }
-    if (!sc.dead) gimbal.probe(n);
+    if (sc.dead) return;
+    gimbal.probe(n);
+    if (c.state.features ? c.state.features.includes("record") : vw.records) always.keep(n);   // 录像关着的替他打开
   })();
   if (keeps(d)) {
     sc.every(60000, () => { if (document.hidden || !vw.records) return; vw.m.fresh(45000); if (vw.day === today()) vw.loadDay(vw.day); });
@@ -100,10 +102,14 @@ function dayList(sc, vw, side) {
     sc.region(["vw", "vday", "mon", "pick"], () => h("div", { class: "day-h" }, h("h2", {}, fmt.dayTitle(dayStart(vw.day))), h("span", { class: "muted" }, side ? sum(visits(vw.day)) : ""),
       h("button", { type: "button", class: "more", "aria-expanded": String(picking), onclick: () => { picking = !picking; if (!picking && vw.day !== today()) vw.live(); bus.emit("pick"); } }, picking ? "收起" : "别的日子", icon(picking ? "chevron-up" : "chevron-right")))),
     sc.region(["pick"], () => picking && dayStrip(vw.day, dots(), k => vw.openDay(k))),
-    sc.region(["vw", "vday", "mon"], () => {
+    sc.region(["vw", "vday", "mon", "rec"], () => {
+      // 录像没开、停了就照实说，不说成「没人来过」。门铃停的是全天录像，有人来还是会录
+      const a = d.kind === "camera" && vw.day === today() ? always.of(d.name) : {};
+      const bad = a.state === "off" ? "录像没打开：" + a.note : a.state === "stopped" && !isDoor(d) ? "现在没在录：" + a.note : "";
       const now = visits(vw.day), y = new Date(); y.setDate(y.getDate() - 1);
       const yk = fmt.key(y), before = vw.day === today() ? visits(yk) : [], busy = vw.m.inflight > 0 || !!vw.asking[vw.day];
-      return [now.length ? group(vw.day, now) : h("p", { class: "nothing" }, busy ? [spin(), " 正在看有没有人来过…"] : vw.m.failed && !vw.m.events.length ? vw.m.note || "没问到，等一会儿再看" : vw.day === today() ? "今天还没人来过" : "这天没人来过，也没动静"),
+      return [bad && h("p", { class: "nothing" }, bad), a.state === "off" && btn("再试一次", () => always.keep(d.name, 0), "block soft"),
+        now.length ? group(vw.day, now) : !bad && h("p", { class: "nothing" }, a.state === "opening" ? [spin(), " 正在打开录像…"] : a.state === "fresh" ? "录像刚打开，有人来过会列在这里" : busy ? [spin(), " 正在看有没有人来过…"] : vw.m.failed && !vw.m.events.length ? vw.m.note || "没问到，等一会儿再看" : vw.day === today() ? "今天还没人来过" : "这天没人来过，也没动静"),
         before.length > 0 && [h("div", { class: "day-h" }, h("h2", {}, "昨天"), h("span", { class: "muted" }, side ? sum(before) : "")), group(yk, before)],
         h("a", { class: "more all", href: href("feed", d.name) }, "看全部", icon("chevron-right"))];
     }));
@@ -393,32 +399,32 @@ function liveSettings(d, lens) {
 
 // ───────────────────────── 录像设置 ─────────────────────────
 
-/** 录像设置（家里电脑录的） */
+/** 录像设置（家里电脑录的）。录像一直开着，这里没有开关，只调怎么录 */
 function recSettings(d) {
-  const n = d.name, bell = cams.bell(n);
-  let s = { continuous: true, motion: true, sens: 50, pre: 5, post: 15, night: true }, st = {}, loaded = false, note = "", reply = "";
+  const n = d.name, bell = cams.bell(n), a = always.of(n);
+  let s = { sens: 50, pre: 5, post: 15, night: null }, st = {}, loaded = false, note = "", reply = "";
   sheet("录像设置", sc => {
     const el = sc.region([], () => {
       if (!loaded) return h("div", { class: "empty" }, note ? [icon("cloud-off"), h("p", {}, note), btn("再试一次", load)] : [spin(), h("p", {}, "问家里电脑…")]);
       const num = k => Number(st[k]) || 0, flag = (t, k, sub) => toggle(t, s[k], v => save({ [k]: v }), { sub });
       return [
         note && h("p", { class: "note c-red" }, note),
-        section("录像", [flag("全天录像", "continuous"), flag("有动静的另外存一段", "motion")], bell
-          ? "全天录像：门铃会一直醒着，只在插电时录，拔了电自动停；每 10 分钟一段，先存家里电脑再传小橘云盘。没开全天录像时，门铃被人体感应叫醒就录一段 20 秒。"
-          : "全天录像每 10 分钟一段，一天大约 5 GB；有动静的另外存一段，动之前几秒也在里面。都存在小橘云盘（Telegram 频道），永久保留，不占家里电脑的硬盘。"),
-        reply && h("p", { class: "note" }, reply),
-        section("有动静", [slider("灵敏度", s.sens, v => save({ sens: v }), { disabled: !s.motion }),
-          stepper(`动之前录 ${s.pre} 秒`, s.pre, 0, 10, 1, v => save({ pre: v }), !s.motion),
-          stepper(`动停了再录 ${s.post} 秒`, s.post, 5, 60, 5, v => save({ post: v }), !s.motion)],
-        "灵敏度越高，越小的动静也算。画面左上角的时间水印不算；开关灯、夜视切换那一下也不算。"),
-        !bell && section("夜视", flag("晚上自动开夜视", "night", st.ir_note),
-          "太阳下山 15 分钟后开，日出 15 分钟后关；白天屋里太暗（拉着窗帘）也会开。你手动开关过夜视，就到下次天亮或天黑之前不自动管。"),
-        section("现在怎么样", [line("录像", st.recording ? "正在录" : "没在录"),
+        a.state === "off" && [h("p", { class: "note c-red" }, "录像没打开：" + a.note), btn("再试一次", load, "block soft")],
+        section("录像", [line("录像", st.recording ? "正在录" : "没在录"),
           typeof st.allday_on === "boolean" && line("全天录像", st.allday_on ? "正在录" : "没在录"),
           st.why_not && h("p", { class: "note pad" }, "没在录：" + st.why_not),
           line("今天全天录了", fmt.mins(num("today_minutes"))), line("今天有动静", num("today_events") + " 段"),
           line("等着传云盘", num("pending") ? `${num("pending")} 段（${num("pending_mb").toFixed(1)} MB）` : "没有"),
-          st.upload_error && h("p", { class: "note pad c-red" }, st.upload_error)]),
+          st.upload_error && h("p", { class: "note pad c-red" }, st.upload_error)], "录像一直开着，不用管。" + (bell
+          ? "插着电的时候全天录，门铃会一直醒着；每 10 分钟一段，先存家里电脑再传小橘云盘。拔了电，有人来就录一段 20 秒。"
+          : "全天录每 10 分钟一段，一天大约 5 GB；有动静的另外存一段，动之前几秒也在里面。都存在小橘云盘（Telegram 频道），永久保留，不占家里电脑的硬盘。")),
+        reply && h("p", { class: "note" }, reply),
+        section("有动静", [slider("灵敏度", s.sens, v => save({ sens: v })),
+          stepper(`动之前录 ${s.pre} 秒`, s.pre, 0, 10, 1, v => save({ pre: v })),
+          stepper(`动停了再录 ${s.post} 秒`, s.post, 5, 60, 5, v => save({ post: v }))],
+        "灵敏度越高，越小的动静也算。画面左上角的时间水印不算；开关灯、夜视切换那一下也不算。"),
+        !bell && typeof s.night === "boolean" && section("夜视", flag("晚上自动开夜视", "night", st.ir_note),
+          "太阳下山 15 分钟后开，日出 15 分钟后关；白天屋里太暗（拉着窗帘）也会开。你手动开关过夜视，就到下次天亮或天黑之前不自动管。"),
       ];
     });
     const apply = r => {
@@ -427,7 +433,7 @@ function recSettings(d) {
       note = r.ok === false ? r.text || "没成功" : ""; loaded = loaded || r.ok !== false;
     };
     const call = (a, x) => relayCall(n, a, x, 25, t => { note = t; });
-    async function load() { note = ""; el.redraw(); const r = await call("rec_get", {}); if (r) apply(r); else note ||= "家里电脑没回答"; el.redraw(); }
+    async function load() { note = ""; el.redraw(); const r = await always.keep(n, 0, t => { note = t; }); if (r) apply(r); else note ||= "家里电脑没回答"; el.redraw(); }
     async function save(x) {
       const old = { ...s }; note = ""; Object.assign(s, x); el.redraw();
       const r = await call("rec_set", x);
