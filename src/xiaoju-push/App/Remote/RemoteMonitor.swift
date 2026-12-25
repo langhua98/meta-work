@@ -17,9 +17,19 @@ struct MonitorEvent: Identifiable {
     let labels: String  // 认出来在动的是什么（「人×2、猫」），安卓 0.12+，认不出来是空
     let sound: Bool     // 声音监听录的一段（只有声音，.wav），安卓 0.41+
     let thumb: UIImage?
+    /// 这段动静在全天录像里的位置（电脑上的监控桥接）。有它时动静片段可以不单独传，看的时候从全天录像里截出来。
+    /// 跨两段全天录像时有两项，按时间顺序。
+    var parts: [ClipPart] = []
     /// 有没有能放的文件（视频或者录音）
     var hasMedia: Bool { video || sound }
     var id: String { name }
+}
+
+/// 全天录像里的一段：云盘路径、从第几秒到第几秒。
+struct ClipPart {
+    let path: String
+    let from: Double
+    let to: Double
 }
 
 @MainActor
@@ -216,10 +226,17 @@ final class RemoteMonitor: ObservableObject {
         let got = list.map { o -> MonitorEvent in
             let thumb = (o["thumb"] as? String).flatMap { Data(base64Encoded: $0) }.flatMap { UIImage(data: $0) }
             let at = Date(timeIntervalSince1970: ((o["at"] as? NSNumber)?.doubleValue ?? 0) / 1000)
+            let parts = ((o["parts"] as? [[String: Any]]) ?? []).compactMap { p -> ClipPart? in
+                guard let path = p["path"] as? String, !path.isEmpty,
+                      let from = (p["from"] as? NSNumber)?.doubleValue, let to = (p["to"] as? NSNumber)?.doubleValue,
+                      to > from else { return nil }
+                return ClipPart(path: path, from: from, to: to)
+            }
             return MonitorEvent(name: (o["name"] as? String) ?? "", at: at, dur: (o["dur"] as? Int) ?? 0,
                                 motions: (o["motions"] as? Int) ?? 1, video: (o["video"] as? Bool) ?? false,
                                 uploaded: (o["uploaded"] as? String) ?? "", size: (o["size"] as? Int) ?? 0,
-                                labels: (o["labels"] as? String) ?? "", sound: (o["sound"] as? Bool) ?? false, thumb: thumb)
+                                labels: (o["labels"] as? String) ?? "", sound: (o["sound"] as? Bool) ?? false, thumb: thumb,
+                                parts: parts)
         }
         events = more ? events + got : got
         moreEvents = got.count >= 30
@@ -230,6 +247,11 @@ final class RemoteMonitor: ObservableObject {
     /// 别的照旧下到本机（fetch）。返回 nil 表示打不开，原因在 note。
     func open(_ e: MonitorEvent) async -> URL? {
         opening = e.name; defer { opening = "" }
+        if !e.parts.isEmpty {
+            if FileManager.default.fileExists(atPath: localURL(e).path) { return localURL(e) }
+            if let cut = await cutFromAllDay(e) { return cut }
+            // 全天录像还没传完（或者中转不在）：照旧走单独传的动静片段，或者问对方要（对方从本机的全天录像里截）
+        }
         if e.video, !e.sound, !e.uploaded.isEmpty, !FileManager.default.fileExists(atPath: localURL(e).path) {
             note = "问云盘要中转地址…"
             let s = Store.shared
@@ -238,6 +260,47 @@ final class RemoteMonitor: ObservableObject {
             if let st = try? await cf.streamURL(e.uploaded) { note = ""; return st }
         }
         return await fetch(e, viaRelay: false, preferStream: true)
+    }
+
+    /// 从云盘上的全天录像里截出这段动静：经中转只取用到的那一段（不用整段 10 分钟都下），原样拷贝不重新压缩，
+    /// 存成本机文件，之后放、存相册、分享都和单独传的动静片段一样。全天录像还没传上去、中转不在时返回 nil。
+    func cutFromAllDay(_ e: MonitorEvent) async -> URL? {
+        let s = Store.shared
+        let cf = CloudFiles(base: s.cloudURL.isEmpty ? Store.defaultCloudURL : s.cloudURL,
+                            readToken: s.cloudToken, writeToken: s.cloudToken)
+        note = "从全天录像里截这一段…"
+        var urls: [URL] = []
+        for p in e.parts {
+            guard let u = try? await cf.streamURL(p.path) else { note = ""; return nil }
+            urls.append(u)
+        }
+        let comp = AVMutableComposition()
+        do {
+            for (p, u) in zip(e.parts, urls) {
+                let asset = AVURLAsset(url: u)
+                let total = try await asset.load(.duration).seconds
+                let end = min(p.to, total)
+                guard end > p.from else { continue }
+                let range = CMTimeRange(start: CMTime(seconds: p.from, preferredTimescale: 600),
+                                        end: CMTime(seconds: end, preferredTimescale: 600))
+                try await comp.insertTimeRange(range, of: asset, at: comp.duration)
+            }
+        } catch {
+            note = ""
+            return nil
+        }
+        guard comp.duration.seconds > 0,
+              let ex = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetPassthrough) else { note = ""; return nil }
+        let local = localURL(e)
+        let tmp = local.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".mov")
+        ex.outputURL = tmp
+        ex.outputFileType = .mov
+        await ex.export()
+        guard ex.status == .completed else { try? FileManager.default.removeItem(at: tmp); note = ""; return nil }
+        try? FileManager.default.removeItem(at: local)
+        guard (try? FileManager.default.moveItem(at: tmp, to: local)) != nil else { note = ""; return nil }
+        note = ""
+        return local
     }
 
     func localURL(_ e: MonitorEvent) -> URL {
@@ -512,7 +575,7 @@ struct RemoteMonitorView: View {
             }
             Spacer()
             if m.opening == e.name { ProgressView() }
-            else if !e.uploaded.isEmpty { Image(systemName: "icloud.fill").foregroundStyle(Theme.muted) }
+            else if !e.uploaded.isEmpty || !e.parts.isEmpty { Image(systemName: "icloud.fill").foregroundStyle(Theme.muted) }
         }
     }
 
