@@ -964,7 +964,10 @@ const eventOf = o => {
   const t = String(o.thumb || ""), path = /\.(jpe?g|png|webp)$/i.test(t);
   return { name: o.name || "", at: new Date(Number(o.at) || 0), dur: o.dur || 0, motions: o.motions ?? 1,
     video: !!o.video, uploaded: o.uploaded || "", size: o.size || 0, labels: o.labels || "", sound: !!o.sound,
-    person: typeof o.person === "boolean" ? o.person : null, thumb: path ? "" : t, pic: path ? t : o.pic || "" };
+    person: typeof o.person === "boolean" ? o.person : null, thumb: path ? "" : t, pic: path ? t : o.pic || "",
+    // 这段动静在全天录像里的位置（监控、门铃）：有它时动静片段可以不单独传，看的时候直接放全天录像的那一段
+    parts: (Array.isArray(o.parts) ? o.parts : []).filter(p => p && p.path && Number(p.to) > Number(p.from))
+      .map(p => ({ path: String(p.path), from: Number(p.from), to: Number(p.to) })) };
 };
 
 /** 一台设备的录像列表和移动侦测设置。变了就 emit("mon") */
@@ -1098,6 +1101,19 @@ class Monitor {
   async open(e) {
     this.opening = e.name; bus.emit("mon");
     try {
+      if (e.video && !e.sound && e.parts && e.parts.length) {
+        // 从全天录像里放这一段：每段问一个中转地址，放的时候跳到 from、到 to 停（跨两段时接着放下一段）
+        this.say("从全天录像里找这一段…");
+        const parts = [];
+        for (const p of e.parts) {
+          let url = null;
+          try { url = await cloud.streamURL(p.path); } catch { /* 全天录像还没传上去 */ }
+          if (!url) { parts.length = 0; break; }
+          parts.push({ url, from: p.from, to: p.to });
+        }
+        if (parts.length) { this.say(""); return { url: parts[0].url, parts }; }
+        // 还没传完：照旧放单独传的动静片段，或者问对方要
+      }
       if (e.video && !e.sound && e.uploaded) {
         this.say("问云盘要中转地址…");
         try { const url = await cloud.streamURL(e.uploaded); if (url) { this.say(""); return { url }; } } catch { /* 改走下载 */ }

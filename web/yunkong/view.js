@@ -144,10 +144,32 @@ class Viewer {
       return this.show(h("audio", { controls: true, autoplay: true, src: got.url }));
     }
     const v = clipVideo(this.play, got, () => this.m.fetch(e), this.say, l => { this.got = l; this.changed(); }), sub = this.play;
-    v.addEventListener("ended", () => {   // 同一次后面还有几段，接着放
+    const after = () => {   // 同一次后面还有几段，接着放
       const next = this.visit(e).all.find(x => x.at > e.at && x.video && !x.sound);
       if (!sub.dead && next) this.playEvent(next);
-    });
+    };
+    if (got.parts) {
+      // 全天录像里的一段：跳到开头，到结尾停；跨两段的接着放下一段
+      let i = 0, done = 0;
+      const seek = () => { const p = got.parts[i]; if (v.currentTime < p.from - 0.5 || v.currentTime > p.to) v.currentTime = p.from; };
+      v.addEventListener("loadedmetadata", seek);
+      v.addEventListener("timeupdate", () => {
+        const p = got.parts[i];
+        if (v.seeking || v.currentTime < p.to) return;
+        done += p.to - p.from;
+        if (++i < got.parts.length) { v.src = got.parts[i].url; v.play().catch(() => {}); return; }
+        v.pause(); after();
+      });
+      v.addEventListener("ended", () => {
+        if (i + 1 < got.parts.length) { done += got.parts[i].to - got.parts[i].from; v.src = got.parts[++i].url; v.play().catch(() => {}); }
+        else after();
+      });
+      v.addEventListener("timeupdate", () => {
+        if (!v.seeking && i < got.parts.length) { this.head = +e.at + (done + Math.max(0, v.currentTime - got.parts[i].from)) * 1000; bus.emit("vhead"); }
+      });
+      return this.show(v);
+    }
+    v.addEventListener("ended", after);
     v.addEventListener("timeupdate", () => { if (!v.seeking) { this.head = +e.at + v.currentTime * 1000; bus.emit("vhead"); } });
     this.show(v);
   }
